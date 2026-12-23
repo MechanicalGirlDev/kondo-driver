@@ -482,6 +482,8 @@ impl Flags {
     const PWMINH_BIT: u8 = 0b0000_1000; // bit3
     const ROTATION_MODE_BIT: u8 = 0b0001_0000; // bit4
     const SLAVE_BIT: u8 = 0b1000_0000; // bit7
+    const WRITABLE_MASK: u8 =
+        Self::REVERSE_BIT | Self::PWMINH_BIT | Self::ROTATION_MODE_BIT | Self::SLAVE_BIT;
 
     /// Create new Flags
     #[must_use]
@@ -665,6 +667,136 @@ impl Eeprom {
     const fn decode_stretch(high: u8, low: u8) -> Result<Stretch> {
         let stored = Self::decode_nibbles(high, low);
         Stretch::new(stored / 2)
+    }
+
+    // Setter methods
+    //
+    // Each one rewrites only the bytes of its own parameter, so the factory
+    // calibration bytes (BYTE 1-2, 25-26, 33-50, 55-56) survive a
+    // read-modify-write. There is no ID setter: the manual (p.18) requires the
+    // dedicated ID command.
+
+    /// Store `value` as two nibbles starting at `index`
+    const fn with_byte(mut self, index: usize, value: u8) -> Self {
+        let (high, low) = nibble::split(value);
+        self.data[index] = high;
+        self.data[index + 1] = low;
+        self
+    }
+
+    /// Set stretch gain (BYTE 3-4, stored as logical value ×2).
+    #[must_use]
+    pub const fn with_stretch(self, value: Stretch) -> Self {
+        self.with_byte(2, value.value() * 2)
+    }
+
+    /// Set speed (BYTE 5-6).
+    #[must_use]
+    pub const fn with_speed(self, value: Speed) -> Self {
+        self.with_byte(4, value.value())
+    }
+
+    /// Set punch (BYTE 7-8).
+    #[must_use]
+    pub const fn with_punch(self, value: Punch) -> Self {
+        self.with_byte(6, value.value())
+    }
+
+    /// Set deadband (BYTE 9-10).
+    #[must_use]
+    pub const fn with_deadband(self, value: DeadBand) -> Self {
+        self.with_byte(8, value.value())
+    }
+
+    /// Set damping (BYTE 11-12).
+    #[must_use]
+    pub const fn with_damping(self, value: Damping) -> Self {
+        self.with_byte(10, value.value())
+    }
+
+    /// Set protection time (BYTE 13-14).
+    #[must_use]
+    pub const fn with_protection(self, value: Protection) -> Self {
+        self.with_byte(12, value.value())
+    }
+
+    /// Set flags (BYTE 15-16).
+    ///
+    /// Only reverse, PWMINH, rotation mode, and slave are taken from `flags`.
+    /// The fixed bit2 is always written as 1; the read-only FREE bit and the
+    /// unused bits keep the value already in this image.
+    #[must_use]
+    pub const fn with_flags(self, flags: Flags) -> Self {
+        let current = self.flags().as_u8();
+        let value = (flags.as_u8() & Flags::WRITABLE_MASK)
+            | (current & !Flags::WRITABLE_MASK)
+            | Flags::FIXED_BIT;
+        self.with_byte(14, value)
+    }
+
+    /// Set limiter (BYTE 17-24).
+    ///
+    /// Fails with [`Error::InvalidParameter`] if the public fields of `limiter`
+    /// are outside the ranges [`Limiter::new`] accepts.
+    pub const fn with_limiter(self, limiter: Limiter) -> Result<Self> {
+        if !Limiter::is_valid(limiter.forward, limiter.reverse) {
+            return Err(Error::InvalidParameter);
+        }
+        let [forward_high, forward_low] = limiter.forward.to_be_bytes();
+        let [reverse_high, reverse_low] = limiter.reverse.to_be_bytes();
+        Ok(self
+            .with_byte(16, forward_high)
+            .with_byte(18, forward_low)
+            .with_byte(20, reverse_high)
+            .with_byte(22, reverse_low))
+    }
+
+    /// Set communication speed (BYTE 27-28); the servo applies it after a power cycle.
+    #[must_use]
+    pub const fn with_baud_rate(self, value: BaudRate) -> Self {
+        self.with_byte(26, value.as_u8())
+    }
+
+    /// Set temperature limit (BYTE 29-30).
+    #[must_use]
+    pub const fn with_temperature_limit(self, value: Temperature) -> Self {
+        self.with_byte(28, value.value())
+    }
+
+    /// Set current limit (BYTE 31-32).
+    #[must_use]
+    pub const fn with_current_limit(self, value: CurrentLimit) -> Self {
+        self.with_byte(30, value.value())
+    }
+
+    /// Set response (BYTE 51-52).
+    #[must_use]
+    pub const fn with_response(self, value: Response) -> Self {
+        self.with_byte(50, value.value())
+    }
+
+    /// Set user offset (BYTE 53-54).
+    #[must_use]
+    pub const fn with_user_offset(self, value: UserOffset) -> Self {
+        self.with_byte(52, value.as_u8())
+    }
+
+    /// Set characteristic change stretch 1 (BYTE 59-60, stored as logical value ×2).
+    #[must_use]
+    pub const fn with_stretch1(self, value: Stretch) -> Self {
+        self.with_byte(58, value.value() * 2)
+    }
+
+    /// Set characteristic change stretch 2 (BYTE 61-62, stored as logical value ×2).
+    #[must_use]
+    pub const fn with_stretch2(self, value: Stretch) -> Self {
+        self.with_byte(60, value.value() * 2)
+    }
+
+    /// Set characteristic change stretch 3 (BYTE 63-64, stored as logical value ×2).
+    #[must_use]
+    pub const fn with_stretch3(self, value: Stretch) -> Self {
+        self.with_byte(62, value.value() * 2)
     }
 
     // Getter methods
