@@ -22,6 +22,31 @@ fn read_param_byte(data: &[u8]) -> Result<u8> {
     Ok(data[2])
 }
 
+/// Join the two 7-bit halves of a reported angle into its 14-bit value
+const fn join_angle(high: u8, low: u8) -> Result<u16> {
+    if (high | low) & 0x80 != 0 {
+        return Err(Error::DecodeError);
+    }
+    Ok(((high as u16) << 7) | (low as u16))
+}
+
+/// Decode a position response, returning the reported angle unchecked
+///
+/// Same frame as [`decode_position_response`], but any 14-bit value
+/// (0..=16383, manual p.14) is returned. A servo turned by hand while free can
+/// report an angle outside the range [`Position`] allows for commands.
+pub fn decode_position_response_raw(data: &[u8]) -> Result<(ServoId, u16)> {
+    if data.len() < 3 {
+        return Err(Error::InvalidDataLength {
+            expected: 3,
+            actual: data.len(),
+        });
+    }
+
+    let id = ServoId::new(extract_servo_id(data[0]))?;
+    Ok((id, join_angle(data[1], data[2])?))
+}
+
 /// Decode a position response
 ///
 /// # Structure
@@ -101,6 +126,21 @@ pub fn decode_read_touch_response(data: &[u8]) -> Result<Position> {
     // Combine the position data in 7-bit parts
     let position = (u16::from(tch_h) << 7) | u16::from(tch_l);
     Position::new(position)
+}
+
+/// Decode an angle read response (ICS3.6 only), returning the angle unchecked
+///
+/// Same frame as [`decode_read_touch_response`], but any 14-bit value
+/// (0..=16383, manual p.14) is returned.
+pub fn decode_read_touch_response_raw(data: &[u8]) -> Result<u16> {
+    if data.len() < 4 {
+        return Err(Error::InvalidDataLength {
+            expected: 4,
+            actual: data.len(),
+        });
+    }
+
+    join_angle(data[2], data[3])
 }
 
 /// Decode an ID read response
