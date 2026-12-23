@@ -333,14 +333,14 @@ bounded_u8!(
     "Smallest dead band (most sensitive).", "Largest dead band (least sensitive)."
 );
 bounded_u8!(
-    /// Damping (range: 1-255, braking characteristics)
+    /// Damping (range: 1-255, braking characteristics; smaller values brake earlier and stop more smoothly)
     Damping, 1, 255,
-    "Weakest damping.", "Strongest damping."
+    "Slow end of the range: brakes earliest.", "Fast end of the range: brakes latest."
 );
 bounded_u8!(
-    /// Response (range: 1-5, startup characteristics)
+    /// Response (range: 1-5, startup characteristics; larger values rise more sharply)
     Response, 1, 5,
-    "Fastest response.", "Slowest response."
+    "Slowest, smoothest start.", "Fastest, sharpest start."
 );
 bounded_u8!(
     /// Protection (range: 10-255, protection operating time)
