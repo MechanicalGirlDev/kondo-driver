@@ -474,12 +474,13 @@ pub struct Flags {
 }
 
 impl Flags {
-    // Bit definitions follow manual p.24, "Flag Details"
+    // Bit definitions follow manual p.25, "Flag Details". The upper nibble holds
+    // slave (bit3 of the nibble) and rotation mode (bit0 of the nibble).
     const REVERSE_BIT: u8 = 0b0000_0001; // bit0
     const FREE_BIT: u8 = 0b0000_0010; // bit1 (read-only reference)
     const FIXED_BIT: u8 = 0b0000_0100; // bit2 (always 1, writes prohibited)
     const PWMINH_BIT: u8 = 0b0000_1000; // bit3
-    const ROTATION_MODE_BIT: u8 = 0b0010_0000; // bit5
+    const ROTATION_MODE_BIT: u8 = 0b0001_0000; // bit4
     const SLAVE_BIT: u8 = 0b1000_0000; // bit7
 
     /// Create new Flags

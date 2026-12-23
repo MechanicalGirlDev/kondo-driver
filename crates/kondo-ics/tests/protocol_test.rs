@@ -805,8 +805,8 @@ fn flag_setters_are_individually_reversible() {
     assert_eq!(base.with_free(true).as_u8() & 0b0000_0010, 0b0000_0010);
     assert_eq!(base.with_pwminh(true).as_u8() & 0b0000_1000, 0b0000_1000);
     assert_eq!(
-        base.with_rotation_mode(true).as_u8() & 0b0010_0000,
-        0b0010_0000
+        base.with_rotation_mode(true).as_u8() & 0b0001_0000,
+        0b0001_0000
     );
     assert_eq!(base.with_slave(true).as_u8() & 0b1000_0000, 0b1000_0000);
 }
