@@ -1,0 +1,30 @@
+[package]
+name = "kondo-rcb-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Serial transport and CLI for Kondo RCB-4 and RCB-3 control boards"
+
+[lib]
+name = "kondo_rcb_serial"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kondo-rcb-cli"
+path = "src/main.rs"
+
+[features]
+# Publishes the in-memory `fake::FakePort` and `from_port` constructors for downstream
+# integration tests. No extra dependency.
+testing = []
+
+[dependencies]
+kondo-rcb = { path = "../kondo-rcb" }
+clap = { version = "4", features = ["derive"] }
+serialport = "4"
+thiserror = "2"
+
+[lints]
+workspace = true
