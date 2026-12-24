@@ -5,14 +5,15 @@ use crate::serial::IcsSerialPort;
 use core::time::Duration;
 use kondo_ics::{
     Current, CurrentLimit, Eeprom, Position, ServoId, Speed, Stretch, SubCommand, Temperature,
-    decode_generic_read_response, decode_generic_write_response, decode_position_response,
+    decode_generic_read_response, decode_generic_write_response, decode_position_response_raw,
     decode_read_current_response, decode_read_eeprom_response, decode_read_id_response,
     decode_read_speed_response, decode_read_stretch_response, decode_read_temperature_response,
-    decode_read_touch_response, decode_write_current_limit_response, decode_write_eeprom_response,
-    decode_write_id_response, decode_write_speed_response, decode_write_stretch_response,
-    decode_write_temperature_limit_response, encode_generic_read, encode_generic_write,
-    encode_position, encode_read, encode_read_id, encode_write_current_limit, encode_write_eeprom,
-    encode_write_id, encode_write_speed, encode_write_stretch, encode_write_temperature_limit,
+    decode_read_touch_response_raw, decode_write_current_limit_response,
+    decode_write_eeprom_response, decode_write_id_response, decode_write_speed_response,
+    decode_write_stretch_response, decode_write_temperature_limit_response, encode_generic_read,
+    encode_generic_write, encode_position, encode_read, encode_read_id, encode_write_current_limit,
+    encode_write_eeprom, encode_write_id, encode_write_speed, encode_write_stretch,
+    encode_write_temperature_limit,
 };
 use std::thread::sleep;
 
@@ -207,6 +208,12 @@ impl<'a> IcsTransaction<'a> {
     /// echo a complete late reply of the same servo that arrives after this call
     /// has started cannot be told from the current one.
     pub fn set_position_fast(&mut self, id: ServoId, pos: Position) -> Result<Position> {
+        commanded(self.set_position_fast_raw(id, pos)?)
+    }
+
+    /// [`Self::set_position_fast`] returning the reported angle as it is
+    /// (0..=16383, manual p.14), including values no command may carry.
+    pub fn set_position_fast_raw(&mut self, id: ServoId, pos: Position) -> Result<u16> {
         let mut tx_buf = [0u8; 3];
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
 
@@ -225,7 +232,7 @@ impl<'a> IcsTransaction<'a> {
         result
     }
 
-    fn receive_position_fast(&mut self, id: ServoId, sent: &[u8; 3]) -> Result<Position> {
+    fn receive_position_fast(&mut self, id: ServoId, sent: &[u8; 3]) -> Result<u16> {
         let mut rx = [0u8; 3];
         if !self.skip_echo {
             // Read all 6 bytes at once: echo (3) + response (3)
@@ -244,6 +251,12 @@ impl<'a> IcsTransaction<'a> {
 
     /// Set the position and get the current position
     pub fn set_position(&mut self, id: ServoId, pos: Position) -> Result<Position> {
+        commanded(self.set_position_raw(id, pos)?)
+    }
+
+    /// [`Self::set_position`] returning the reported angle as it is
+    /// (0..=16383, manual p.14), including values no command may carry.
+    pub fn set_position_raw(&mut self, id: ServoId, pos: Position) -> Result<u16> {
         let mut tx_buf = [0u8; 3];
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
 
@@ -273,6 +286,28 @@ impl<'a> IcsTransaction<'a> {
         buf: &mut [u8],
         out: &mut [Option<Position>],
     ) -> Result<usize> {
+        self.read_batch(ids, buf, out, |raw| Position::new(raw).ok())
+    }
+
+    /// [`Self::read_positions_batch`] returning the reported angles as they are
+    /// (0..=16383). The typed form stops at an angle outside the command range;
+    /// this one stops only at a slice that is not the expected reply.
+    pub fn read_positions_batch_raw(
+        &mut self,
+        ids: &[ServoId],
+        buf: &mut [u8],
+        out: &mut [Option<u16>],
+    ) -> Result<usize> {
+        self.read_batch(ids, buf, out, Some)
+    }
+
+    fn read_batch<T>(
+        &mut self,
+        ids: &[ServoId],
+        buf: &mut [u8],
+        out: &mut [Option<T>],
+        convert: impl Fn(u16) -> Option<T>,
+    ) -> Result<usize> {
         let stride = reply_stride(self.skip_echo);
         let want = ids.len() * stride;
         if buf.len() < want || out.len() < ids.len() {
@@ -297,8 +332,14 @@ impl<'a> IcsTransaction<'a> {
         }
         let skip_echo = self.skip_echo;
         let port = &*self.port;
-        let matched =
-            split_batch_replies(&buf[..got], ids, skip_echo, |id| port.unanswered(id), out);
+        let matched = split_batch(
+            &buf[..got],
+            ids,
+            skip_echo,
+            |id| port.unanswered(id),
+            out,
+            convert,
+        );
         if matched < ids.len() {
             self.port.mark_stale();
         }
@@ -327,8 +368,14 @@ impl<'a> IcsTransaction<'a> {
 
     /// Set the servo to the FREE state
     pub fn free(&mut self, id: ServoId) -> Result<Position> {
+        commanded(self.free_raw(id)?)
+    }
+
+    /// [`Self::free`] returning the reported angle as it is (0..=16383).
+    /// A limp servo can be turned outside the command range.
+    pub fn free_raw(&mut self, id: ServoId) -> Result<u16> {
         let free_pos = Position::new(0)?;
-        self.set_position(id, free_pos)
+        self.set_position_raw(id, free_pos)
     }
 
     // Read parameters
@@ -383,14 +430,18 @@ impl<'a> IcsTransaction<'a> {
 
     /// Read angle (ICS3.6 only)
     pub fn read_touch(&mut self, id: ServoId) -> Result<Position> {
+        commanded(self.read_touch_raw(id)?)
+    }
+
+    /// [`Self::read_touch`] returning the angle as it is (0..=16383).
+    pub fn read_touch_raw(&mut self, id: ServoId) -> Result<u16> {
         let mut tx_buf = [0u8; 2];
         let tx_len = encode_read(id, SubCommand::Touch, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 4];
         self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
-        let pos = decode_read_touch_response(&rx_buf)?;
-        Ok(pos)
+        Ok(decode_read_touch_response_raw(&rx_buf)?)
     }
 
     /// Read EEPROM
@@ -610,12 +661,13 @@ fn reply_stride(skip_echo: bool) -> usize {
 /// ids make that detectable, so the tail is dropped instead: those joints keep their previous
 /// measurement (the commands went out regardless). On a link with echo, each slice must also
 /// start with the frame that was sent to that servo (`sent`).
-fn split_batch_replies(
+fn split_batch<T>(
     buf: &[u8],
     ids: &[ServoId],
     skip_echo: bool,
     sent: impl Fn(u8) -> Option<[u8; 3]>,
-    out: &mut [Option<Position>],
+    out: &mut [Option<T>],
+    convert: impl Fn(u16) -> Option<T>,
 ) -> usize {
     for slot in out.iter_mut().take(ids.len()) {
         *slot = None;
@@ -630,7 +682,7 @@ fn split_batch_replies(
         if !skip_echo && sent(id.value()).is_none_or(|frame| echo != frame) {
             break;
         }
-        let Ok(pos) = decode_own_position(*id, reply) else {
+        let Some(pos) = decode_own_position(*id, reply).ok().and_then(&convert) else {
             break;
         };
         out[i] = Some(pos);
@@ -655,7 +707,7 @@ fn check_echo(sent: &[u8], echo: &[u8]) -> Result<()> {
 /// servo N+1's present position — on the real robot this showed up as a joint jumping
 /// to -2.27 rad for one control tick (bag `20260828-195512.mcap`). Returning `Err`
 /// makes the caller drain and resync, exactly like a decode failure.
-fn decode_own_position(id: ServoId, rx: &[u8]) -> Result<Position> {
+fn decode_own_position(id: ServoId, rx: &[u8]) -> Result<u16> {
     // Position reply header: 0b000iiiii (manual v2.9 p.13).
     let header = rx.first().copied().unwrap_or_default();
     if header != id.value() {
@@ -664,8 +716,14 @@ fn decode_own_position(id: ServoId, rx: &[u8]) -> Result<Position> {
             id.value()
         )));
     }
-    let (_, pos) = decode_position_response(rx)?;
+    let (_, pos) = decode_position_response_raw(rx)?;
     Ok(pos)
+}
+
+/// The typed view of a reported angle. Outside the command range it is an
+/// error, never clamped; use the `_raw` methods to see it.
+fn commanded(raw: u16) -> Result<Position> {
+    Ok(Position::new(raw)?)
 }
 
 #[cfg(test)]
@@ -676,6 +734,18 @@ mod tests {
     /// 7500 = 0x1D4C -> 7-bit halves 0x3A / 0x4C; reply header = id (no MSB).
     fn reply(id: u8) -> [u8; 3] {
         [id, 0x3A, 0x4C]
+    }
+
+    fn split_batch_replies(
+        buf: &[u8],
+        ids: &[ServoId],
+        skip_echo: bool,
+        sent: impl Fn(u8) -> Option<[u8; 3]>,
+        out: &mut [Option<Position>],
+    ) -> usize {
+        split_batch(buf, ids, skip_echo, sent, out, |raw| {
+            Position::new(raw).ok()
+        })
     }
 
     /// The frame `reply`'s command would have been.
@@ -740,12 +810,7 @@ mod tests {
     fn position_reply_from_another_servo_is_rejected() {
         let me = ServoId::new(3).unwrap();
         // Position 7500 = 0x1D4C -> 7-bit halves 0x3A, 0x4C; reply header = 0x00 | id.
-        assert_eq!(
-            decode_own_position(me, &[0x03, 0x3A, 0x4C])
-                .unwrap()
-                .value(),
-            7500
-        );
+        assert_eq!(decode_own_position(me, &[0x03, 0x3A, 0x4C]).unwrap(), 7500);
         let err = decode_own_position(me, &[0x04, 0x3A, 0x4C]).unwrap_err();
         assert!(matches!(err, CliError::UnexpectedResponse(_)), "{err}");
     }
@@ -1367,5 +1432,59 @@ mod tests {
             0
         );
         assert_eq!(out[0], None);
+    }
+
+    // --- angles outside the command range ------------------------------------
+
+    #[test]
+    fn raw_reads_return_any_angle_the_frame_can_carry() {
+        // 3499 = 0x1B 0x2B; a limp servo may report 0..=16383 (manual p.14).
+        let (mut port, _log) = bus(
+            false,
+            vec![
+                vec![0x01, 0x1B, 0x2B],
+                vec![0x01, 0x7F, 0x7F],
+                vec![0x01, 0x00, 0x01],
+                vec![0x21, 0x05, 0x59, 0x6D],
+            ],
+        );
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.free_raw(sid(ID1)).unwrap(), 3499);
+        assert_eq!(tx.set_position_raw(sid(ID1), p7500()).unwrap(), 16383);
+        assert_eq!(tx.set_position_fast_raw(sid(ID1), p7500()).unwrap(), 1);
+        assert_eq!(tx.read_touch_raw(sid(ID1)).unwrap(), 11501);
+    }
+
+    #[test]
+    fn an_out_of_range_angle_is_not_a_broken_reply() {
+        let (mut port, _log) = bus(false, vec![vec![0x01, 0x1B, 0x2B]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert!(matches!(
+            tx.set_position_fast(sid(ID1), p7500()),
+            Err(CliError::Ics(kondo_ics::Error::InvalidPosition(3499)))
+        ));
+        assert!(!port.is_stale(), "the frame itself was fine");
+    }
+
+    #[test]
+    fn a_raw_batch_read_carries_on_past_an_out_of_range_angle() {
+        let ids: Vec<ServoId> = (1..=2).map(sid).collect();
+        let replies = vec![vec![1, 0x1B, 0x2B], vec![2, P7500_H, P7500_L]];
+        let (mut port, _log) = bus(false, replies);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        for id in &ids {
+            tx.send_position_no_response(*id, p7500()).unwrap();
+        }
+        let mut buf = [0u8; 6];
+        let mut out = [None; 2];
+        assert_eq!(
+            tx.read_positions_batch_raw(&ids, &mut buf, &mut out)
+                .unwrap(),
+            2
+        );
+        assert_eq!(out, [Some(3499), Some(7500)]);
     }
 }
