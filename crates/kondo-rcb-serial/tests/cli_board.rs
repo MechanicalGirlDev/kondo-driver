@@ -298,3 +298,21 @@ fn the_wrong_board_is_not_offered_the_path_that_skips_identification() {
     assert!(!ok && text.contains("--no-reply"), "{text}");
     assert!(text.contains("make sure of the port"), "{text}");
 }
+
+#[test]
+fn a_zero_timeout_is_refused_as_an_argument() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kondo-rcb-cli"))
+        .args([
+            "--port",
+            "/nonexistent-rcb-port",
+            "--timeout",
+            "0",
+            "rcb4",
+            "version",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(text.contains("invalid value '0' for '--timeout"), "{text}");
+}
