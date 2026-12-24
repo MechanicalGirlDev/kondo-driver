@@ -169,6 +169,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kondo-rcb"
+version = "0.1.4"
+
+[[package]]
+name = "kondo-rcb-serial"
+version = "0.1.4"
+dependencies = [
+ "clap",
+ "kondo-rcb",
+ "serialport",
+ "thiserror",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
