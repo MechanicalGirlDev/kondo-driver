@@ -824,8 +824,13 @@ impl<'a> IcsTransaction<'a> {
     }
 
     /// Scan the specified ID range to find responding servos
+    ///
+    /// An ID that answers with something invalid does not end the scan, but the
+    /// result is then [`CliError::ScanIncomplete`], which names it and the IDs
+    /// that answered. A failure of the port itself is returned at once.
     pub fn scan(&mut self, start_id: u8, end_id: u8) -> Result<Vec<ServoId>> {
         let mut found = Vec::new();
+        let mut garbled = Vec::new();
 
         for id_val in start_id..=end_id {
             let id = match ServoId::new(id_val) {
@@ -833,12 +838,21 @@ impl<'a> IcsTransaction<'a> {
                 Err(_) => continue,
             };
 
-            if self.ping(id)? {
-                found.push(id);
+            match self.ping(id) {
+                Ok(true) => found.push(id),
+                Ok(false) => {}
+                Err(e @ (CliError::UnexpectedResponse(_) | CliError::Ics(_))) => {
+                    garbled.push((id, e));
+                }
+                Err(e) => return Err(e),
             }
         }
 
-        Ok(found)
+        if garbled.is_empty() {
+            Ok(found)
+        } else {
+            Err(CliError::ScanIncomplete { found, garbled })
+        }
     }
 }
 
@@ -2232,5 +2246,26 @@ mod tests {
         let _ = tx.write_id(sid(5)).unwrap();
         tx.write_eeprom(sid(5), &Eeprom::new(image), CONFIRMED)
             .unwrap();
+    }
+
+    // --- scan reports a garbled reply and goes on --------------------------------
+
+    #[test]
+    fn scan_goes_on_past_a_garbled_reply_and_reports_it() {
+        // 1 answers, 2 garbled, 3 answers, 4 reports a stretch of 0, 5 is silent.
+        let (mut port, log) = bus(
+            true,
+            vec![
+                vec![0x21, 0x01, 0x1E],
+                vec![0x55, 0x01, 0x1E],
+                vec![0x23, 0x01, 0x1E],
+                vec![0x24, 0x01, 0x00],
+            ],
+        );
+        let mut tx = IcsTransaction::new(&mut port);
+        let text = tx.scan(1, 5).unwrap_err().to_string();
+        assert!(text.contains("garbled reply from ID 2, 4"), "{text}");
+        assert!(text.contains("answered: 1, 3"), "{text}");
+        assert_eq!(written(&log).len(), 10, "all five were asked");
     }
 }

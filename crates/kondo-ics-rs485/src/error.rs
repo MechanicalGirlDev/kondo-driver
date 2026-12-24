@@ -1,5 +1,6 @@
 //! Error type definitions
 
+use kondo_ics::ServoId;
 use thiserror::Error;
 
 /// CLI application error type
@@ -47,6 +48,37 @@ pub enum CliError {
         /// What went wrong there.
         source: Box<CliError>,
     },
+
+    /// Some servo of a scan answered with something that is not a valid reply.
+    /// The other IDs were still asked.
+    #[error("{}", describe_scan(found, garbled))]
+    ScanIncomplete {
+        /// IDs that answered correctly.
+        found: Vec<ServoId>,
+        /// IDs that answered wrongly, with the reason. There may be a servo there.
+        garbled: Vec<(ServoId, CliError)>,
+    },
+}
+
+fn describe_scan(found: &[ServoId], garbled: &[(ServoId, CliError)]) -> String {
+    let list = |ids: &mut dyn Iterator<Item = ServoId>| {
+        let ids: Vec<String> = ids.map(|id| id.value().to_string()).collect();
+        if ids.is_empty() {
+            "none".into()
+        } else {
+            ids.join(", ")
+        }
+    };
+    let reasons: Vec<String> = garbled
+        .iter()
+        .map(|(id, error)| format!("\n  ID {}: {error}", id.value()))
+        .collect();
+    format!(
+        "scan: garbled reply from ID {}; answered: {}{}",
+        list(&mut garbled.iter().map(|(id, _)| *id)),
+        list(&mut found.iter().copied()),
+        reasons.concat()
+    )
 }
 
 /// Where an EEPROM or ID write failed.
