@@ -102,6 +102,11 @@ impl IcsSerialPort {
         self.ram_written & 1u32.checked_shl(u32::from(id)).unwrap_or(0) != 0
     }
 
+    /// Whether [`Self::note_ram_write`] was called for any servo.
+    pub(crate) fn any_ram_written(&self) -> bool {
+        self.ram_written != 0
+    }
+
     /// Note that the receive stream can no longer be trusted.
     pub(crate) fn mark_stale(&mut self) {
         self.stale = true;

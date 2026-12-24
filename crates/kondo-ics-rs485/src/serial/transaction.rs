@@ -791,6 +791,11 @@ impl<'a> IcsTransaction<'a> {
     pub fn write_id(&mut self, new_id: ServoId) -> Result<ServoId> {
         let mut tx_buf = [0u8; 4];
         let tx_len = encode_write_id(new_id, &mut tx_buf)?;
+        // Whichever servo takes the new ID may be one whose RAM was written.
+        // Noted before sending: the reply can be lost after the servo changed.
+        if self.port.any_ram_written() {
+            self.port.note_ram_write(new_id.value());
+        }
 
         self.id_transaction(&tx_buf[..tx_len])
             .and_then(|r_cmd| {
@@ -2188,5 +2193,44 @@ mod tests {
             assert!(text.contains("ID write: no valid acknowledge"), "{text}");
             assert!(text.contains(UNKNOWN), "{text}");
         }
+    }
+
+    // --- the RAM-write guard follows the servo to its new ID ---------------------
+
+    #[test]
+    fn an_id_change_does_not_evade_the_ram_write_guard() {
+        // Acknowledged or not: the servo that was written may now be ID 5.
+        for id_reply in [vec![0xE5], vec![]] {
+            let (mut port, log) = bus(true, vec![vec![0x43, 0x02, 9], id_reply]);
+            let mut tx = IcsTransaction::new(&mut port);
+            let _ = tx.write_speed(sid(3), Speed::new(9).unwrap()).unwrap();
+            let _ = tx.write_id(sid(5));
+            let before = written(&log).len();
+            let image = with(eeprom_image(), 57, 5);
+            let result = tx.write_eeprom(sid(5), &Eeprom::new(image), CONFIRMED);
+            assert!(
+                matches!(result, Err(CliError::InvalidArgument(_))),
+                "{result:?}"
+            );
+            assert_eq!(written(&log).len(), before);
+        }
+    }
+
+    #[test]
+    fn an_id_change_without_a_ram_write_leaves_eeprom_writes_allowed() {
+        let image = with(eeprom_image(), 57, 5);
+        let (mut port, _log) = bus(
+            true,
+            vec![
+                vec![0xE5],
+                [&[0x25, 0x00][..], &image].concat(),
+                vec![0x45, 0x00],
+                [&[0x25, 0x00][..], &image].concat(),
+            ],
+        );
+        let mut tx = IcsTransaction::new(&mut port);
+        let _ = tx.write_id(sid(5)).unwrap();
+        tx.write_eeprom(sid(5), &Eeprom::new(image), CONFIRMED)
+            .unwrap();
     }
 }
