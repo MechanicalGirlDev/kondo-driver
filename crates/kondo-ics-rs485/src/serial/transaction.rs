@@ -23,6 +23,10 @@ use std::thread::sleep;
 /// Covers the maximum length of a generic command write: 4 + 2×127 = 258 bytes
 /// (also includes the 66-byte EEPROM write).
 const MAX_PACKET_SIZE: usize = 260;
+/// Least time allowed for an ID reply.
+const ID_TIMEOUT: Duration = Duration::from_millis(600);
+/// Silence required after the one-byte ID reply.
+const ID_QUIET: Duration = Duration::from_millis(10);
 
 /// ICS communication transaction handler
 #[derive(Debug)]
@@ -647,33 +651,46 @@ impl<'a> IcsTransaction<'a> {
 
     /// Send an ID command round trip and return the one-byte response.
     ///
-    /// ID commands alone cannot go through `execute`. There are two reasons, each fatal on its own:
+    /// ID commands cannot go through `execute`: the response MSB is **not**
+    /// masked (manual p.21), and the response to an ID write is the same byte as
+    /// the transmitted CMD (`0xE0 | new_id`).
     ///
-    /// 1. **The response MSB is not masked** (manual p.21, "Only ID commands do not have the MSB masked in the servo's
-    ///    response either"). `receive_response_with_sync` looks for
-    ///    `tx_header & 0x7F`, so the returned `#111xxxxx` matches no byte and
-    ///    it always times out after skipping 16 bytes.
-    /// 2. The response to an ID write is **the same byte as the transmitted CMD** (`0xE0 | new_id`), so
-    ///    the echo-skipping branch of the sync scan mistakes it for our own echo and discards it.
-    ///
-    /// Sync scanning is designed to recover from interrupting responses from other servos, but ID commands are
-    /// **for point-to-point connections only** (on a multidrop bus all units reply simultaneously and corrupt the signal), so
-    /// interruptions cannot occur. Therefore, we only need to skip the echo and read one byte.
+    /// They are **for point-to-point connections only** (on a multidrop bus all
+    /// units reply at once). The official library waits at least 500 ms for them,
+    /// so the port timeout is raised to [`ID_TIMEOUT`] for the exchange.
     fn id_transaction(&mut self, tx_buf: &[u8]) -> Result<u8> {
+        let previous = self.port.timeout();
+        self.port.set_timeout(previous.max(ID_TIMEOUT))?;
+        let result = self.id_exchange(tx_buf);
+        if result.is_err() {
+            self.port.mark_stale();
+        }
+        self.port.set_timeout(previous)?;
+        result
+    }
+
+    fn id_exchange(&mut self, tx_buf: &[u8]) -> Result<u8> {
         self.port.drain_input_buffer()?;
         self.port.write(tx_buf)?;
         self.port.flush()?;
 
-        if self.skip_echo {
-            if self.post_flush_delay_us > 0 {
-                sleep(Duration::from_micros(self.post_flush_delay_us));
-            }
-        } else {
+        if !self.skip_echo {
             self.expect_echo(tx_buf)?;
+        } else if self.post_flush_delay_us > 0 {
+            sleep(Duration::from_micros(self.post_flush_delay_us));
         }
 
         let mut rx = [0u8; 1];
         self.read_or_timeout(&mut rx)?;
+        // Exactly one byte answers. More means the first one was not the answer:
+        // typically an unannounced echo, whose `0xFF` reads as ID 31 and whose
+        // first byte makes an ID write look acknowledged with no servo there.
+        sleep(ID_QUIET);
+        if self.port.has_pending()? {
+            return Err(CliError::UnexpectedResponse(
+                "more bytes after the ID reply (does the link echo while skip_echo is set?)".into(),
+            ));
+        }
         Ok(rx[0])
     }
 
@@ -694,6 +711,13 @@ impl<'a> IcsTransaction<'a> {
 
         let r_cmd = self.id_transaction(&tx_buf[..tx_len])?;
         let written_id = decode_write_id_response(&[r_cmd])?;
+        if written_id != new_id {
+            return Err(CliError::UnexpectedResponse(format!(
+                "wrote ID {} but the reply says {}",
+                new_id.value(),
+                written_id.value()
+            )));
+        }
         Ok(written_id)
     }
 
@@ -1772,5 +1796,46 @@ mod tests {
             );
             assert_eq!(written(&log).len(), before);
         }
+    }
+
+    // --- ID commands (manual p.21-22) --------------------------------------------
+
+    #[test]
+    fn a_missing_servo_on_a_wrongly_declared_echoing_link_is_not_id_31() {
+        let (mut port, _log) = bus(true, vec![vec![]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.read_id());
+        let (mut port, _log) = bus(true, vec![vec![]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.write_id(sid(5)));
+    }
+
+    #[test]
+    fn id_replies_are_checked() {
+        for reply in [vec![0x14], vec![0x74], vec![0xF4, 0x00]] {
+            let (mut port, _log) = bus(true, vec![reply]);
+            assert!(IcsTransaction::new(&mut port).read_id().is_err());
+        }
+        // The servo answers with another ID than the one written.
+        let (mut port, _log) = bus(true, vec![vec![0xE3]]);
+        assert_unexpected(IcsTransaction::new(&mut port).write_id(sid(20)));
+        // Something else than our frame comes back as the echo.
+        let (mut port, _log) = bus(false, vec![vec![0xFF, 0x00, 0x00, 0x01, 0xF4]]);
+        assert_unexpected(IcsTransaction::new(&mut port).read_id());
+    }
+
+    #[test]
+    fn id_commands_wait_at_least_500_ms_and_restore_the_timeout() {
+        let (mut port, log) = bus(true, vec![vec![0xF4]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.read_id().unwrap();
+        assert_eq!(tx.timeout(), Duration::from_millis(10));
+        let waited = log.lock().unwrap().longest_read_timeout;
+        assert!(waited >= Duration::from_millis(500), "{waited:?}");
+        // Also restored when the servo stays silent.
+        assert!(tx.write_id(sid(20)).is_err());
+        assert_eq!(tx.timeout(), Duration::from_millis(10));
     }
 }

@@ -23,6 +23,8 @@ use std::sync::Mutex;
 pub struct BusLog {
     /// Every byte the driver wrote, in order.
     pub written: Vec<u8>,
+    /// Longest timeout in force at any read.
+    pub longest_read_timeout: Duration,
 }
 
 /// See the module docs.
@@ -78,6 +80,10 @@ impl FakePort {
 
 impl Read for FakePort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.longest_read_timeout = log.longest_read_timeout.max(self.timeout);
+        }
         let mut rx = self.rx.borrow_mut();
         if rx.is_empty() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "fake port is idle"));
