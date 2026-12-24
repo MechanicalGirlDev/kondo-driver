@@ -245,6 +245,11 @@ impl<'a> IcsTransaction<'a> {
     /// this servo's. ICS replies carry no sequence number, so on a link without
     /// echo a complete late reply of the same servo that arrives after this call
     /// has started cannot be told from the current one.
+    ///
+    /// On the same link a noise byte equal to the servo ID in front of the reply
+    /// shifts it by one. For servo 0 the result is below the command range, and
+    /// it is refused if the rest of the reply has arrived; a limp servo turned
+    /// there sends the same three bytes, so otherwise it cannot be told apart.
     pub fn set_position_fast(&mut self, id: ServoId, pos: Position) -> Result<Position> {
         commanded(self.set_position_fast_raw(id, pos)?)
     }
@@ -263,11 +268,30 @@ impl<'a> IcsTransaction<'a> {
         self.port.write(&tx_buf[..tx_len])?;
         self.port.flush()?;
 
-        let result = self.receive_position_fast(id, &tx_buf);
-        if result.is_err() {
+        let result = self
+            .receive_position_fast(id, &tx_buf)
+            .and_then(|raw| self.refuse_shifted(raw));
+        // An angle outside the command range may be shifted bytes of which more
+        // is still to come, so the next call drains after that as after an error.
+        if !matches!(result, Ok(raw) if commandable(raw)) {
             self.port.mark_stale();
         }
         result
+    }
+
+    /// Refuse an angle outside the command range with bytes waiting behind it.
+    ///
+    /// A noise byte `0x00` in front of the reply of servo 0 reads as an angle
+    /// below 128 with the rest of the reply left over. A limp servo really can
+    /// report such an angle, so only the leftover tells them apart, and only once
+    /// it has arrived. Angles in the command range cost no call on the port.
+    fn refuse_shifted(&mut self, raw: u16) -> Result<u16> {
+        if !commandable(raw) && self.port.has_pending()? {
+            return Err(CliError::UnexpectedResponse(format!(
+                "more bytes behind a position reply reading {raw}"
+            )));
+        }
+        Ok(raw)
     }
 
     fn receive_position_fast(&mut self, id: ServoId, sent: &[u8; 3]) -> Result<u16> {
@@ -303,7 +327,7 @@ impl<'a> IcsTransaction<'a> {
         let mut rx_buf = [0u8; 3];
         self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
-        decode_own_position(id, &rx_buf)
+        self.refuse_shifted(decode_own_position(id, &rx_buf)?)
     }
 
     /// Read the responses to batched position commands together (for `BusMode::Batch`).
@@ -869,6 +893,11 @@ fn decode_own_position(id: ServoId, rx: &[u8]) -> Result<u16> {
     }
     let (_, pos) = decode_position_response_raw(rx)?;
     Ok(pos)
+}
+
+/// Whether a reported angle is one a command may carry.
+fn commandable(raw: u16) -> bool {
+    (Position::MIN..=Position::MAX).contains(&raw)
 }
 
 /// The typed view of a reported angle. Outside the command range it is an
@@ -1608,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_angle_is_not_a_broken_reply() {
+    fn an_out_of_range_angle_is_typed_as_one() {
         let (mut port, _log) = bus(false, vec![vec![0x01, 0x1B, 0x2B]]);
         let mut tx = IcsTransaction::new(&mut port);
         tx.set_skip_echo(true);
@@ -1616,7 +1645,23 @@ mod tests {
             tx.set_position_fast(sid(ID1), p7500()),
             Err(CliError::Ics(kondo_ics::Error::InvalidPosition(3499)))
         ));
-        assert!(!port.is_stale(), "the frame itself was fine");
+    }
+
+    #[test]
+    fn the_ends_of_the_command_range_need_no_drain() {
+        for (angle, stale) in [
+            (Position::MIN - 1, true),
+            (Position::MIN, false),
+            (Position::MAX, false),
+            (Position::MAX + 1, true),
+        ] {
+            let reply = vec![0x01, (angle >> 7) as u8, (angle & 0x7F) as u8];
+            let (mut port, _log) = bus(false, vec![reply]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            assert_eq!(tx.set_position_fast_raw(sid(ID1), p7500()).unwrap(), angle);
+            assert_eq!(port.is_stale(), stale, "{angle}");
+        }
     }
 
     #[test]
@@ -2012,5 +2057,57 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    // --- an angle outside the command range may be shifted bytes -----------------
+
+    #[test]
+    fn noise_before_the_reply_of_servo_0_is_not_returned_as_an_angle() {
+        // 0x00 followed by 00 3A 4C reads as "servo 0 is at 58".
+        type Call = fn(&mut IcsTransaction<'_>) -> Result<u16>;
+        let calls: [Call; 2] = [
+            |tx| tx.set_position_fast_raw(sid(0), p7500()),
+            |tx| tx.set_position_raw(sid(0), p7500()),
+        ];
+        for call in calls {
+            let noisy = vec![0x00, 0x00, P7500_H, P7500_L];
+            let (mut port, _log) = bus(false, vec![noisy, vec![0x00, P7500_H, P7500_L]]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            assert_unexpected(call(&mut tx));
+            assert_eq!(call(&mut tx).unwrap(), 7500);
+        }
+    }
+
+    #[test]
+    fn three_bytes_alone_cannot_be_told_from_a_limp_servo_at_58() {
+        // The same three bytes are the genuine reply of servo 0 turned to 58, so
+        // while the fourth has not arrived there is nothing to refuse.
+        let (mut port, _log) = bus(false, vec![vec![0x00, 0x00, 0x3A]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.set_position_fast_raw(sid(0), p7500()).unwrap(), 58);
+    }
+
+    #[test]
+    fn bytes_that_follow_an_out_of_range_angle_do_not_reach_the_next_call() {
+        for (angle, typed) in [([0x1B, 0x2B], true), ([0x00, 0x3A], false)] {
+            let first = vec![0x00, angle[0], angle[1]];
+            let (mut port, late) = late_bus(vec![first, vec![0x00, P7500_H, P7500_L]]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            if typed {
+                assert!(tx.set_position_fast(sid(0), p7500()).is_err());
+            } else {
+                assert_eq!(tx.set_position_fast_raw(sid(0), p7500()).unwrap(), 58);
+            }
+            // The rest of a shifted reply, arriving after the call returned.
+            arrives(&late, Duration::ZERO, &[0x4C]);
+            assert_eq!(
+                tx.set_position_fast_raw(sid(0), p7500()).unwrap(),
+                7500,
+                "typed: {typed}"
+            );
+        }
     }
 }
