@@ -5,6 +5,16 @@ use core::time::Duration;
 use serialport::SerialPort;
 use std::io::{Read, Write};
 
+/// ICS line settings: 8 data bits, even parity, 1 stop bit (manual v2.9 p.11).
+fn settings(path: &str, baud_rate: u32, timeout: Duration) -> serialport::SerialPortBuilder {
+    serialport::new(path, baud_rate)
+        .timeout(timeout)
+        .data_bits(serialport::DataBits::Eight)
+        .parity(serialport::Parity::Even)
+        .stop_bits(serialport::StopBits::One)
+        .flow_control(serialport::FlowControl::None)
+}
+
 /// Serial port for ICS communication
 #[derive(Debug)]
 pub struct IcsSerialPort {
@@ -27,13 +37,7 @@ impl IcsSerialPort {
     /// * `baud_rate` - Baud rate (115200, 625000, 1250000)
     /// * `timeout` - Timeout duration
     pub fn open(port_path: &str, baud_rate: u32, timeout: Duration) -> Result<Self> {
-        let port = serialport::new(port_path, baud_rate)
-            .timeout(timeout)
-            .data_bits(serialport::DataBits::Eight)
-            .parity(serialport::Parity::Even)
-            .stop_bits(serialport::StopBits::One)
-            .flow_control(serialport::FlowControl::None)
-            .open()?;
+        let port = settings(port_path, baud_rate, timeout).open()?;
 
         Ok(Self::wrap(port))
     }
@@ -180,6 +184,28 @@ impl IcsSerialPort {
         match err {
             CliError::Io(io_err) => io_err.kind() == std::io::ErrorKind::TimedOut,
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_line_is_opened_8e1_without_flow_control() {
+        let built = format!(
+            "{:?}",
+            settings("/dev/x", 1_250_000, Duration::from_millis(5))
+        );
+        for field in [
+            "baud_rate: 1250000",
+            "data_bits: Eight",
+            "parity: Even",
+            "stop_bits: One",
+            "flow_control: None",
+        ] {
+            assert!(built.contains(field), "{field} missing in {built}");
         }
     }
 }

@@ -31,3 +31,16 @@ fn a_temperature_reading_may_be_zero_but_a_limit_may_not() {
         Err(Error::InvalidTemperature(0))
     );
 }
+
+#[test]
+fn id_and_user_offset_are_read_from_their_own_bytes() {
+    // Manual p.23: user offset BYTE 53-54, ID BYTE 57-58. The neighbours
+    // (BYTE 55-56 are factory data) hold different values.
+    let mut d = [0u8; 64];
+    (d[52], d[53]) = (0xF, 0xF);
+    (d[54], d[55]) = (0x0, 0x2);
+    (d[56], d[57]) = (0x1, 0x3);
+    let eeprom = Eeprom::new(d);
+    assert_eq!(eeprom.user_offset().value(), -1);
+    assert_eq!(eeprom.id().map(ServoId::value), Ok(19));
+}
