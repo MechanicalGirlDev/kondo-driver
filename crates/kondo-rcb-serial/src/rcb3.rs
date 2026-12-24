@@ -203,6 +203,15 @@ impl Rcb3 {
                     if got.len() == len {
                         return Ok(reply?);
                     }
+                    // "This reply, then a notification" and "a notification, then
+                    // more" can both fit, e.g. #15 answering 254. Do not guess.
+                    let next = got.get(len).and_then(|b| notify::frame_len(*b));
+                    let note_fits = got
+                        .get(..n)
+                        .is_some_and(|f| Notification::decode(f).is_ok());
+                    if next.is_some() && note_fits {
+                        return Err(Error::Stray);
+                    }
                 } else {
                     self.fill(&mut got, n, deadline)?;
                 }

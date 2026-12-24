@@ -286,3 +286,45 @@ fn free_without_replies_says_that_nothing_was_sent() {
         );
     }
 }
+
+// --no-reply sends without looking at the board: never offer it for the wrong one.
+#[test]
+fn the_wrong_board_is_not_offered_the_path_that_skips_identification() {
+    let (ok, text, _) = run(Model::Rcb4, &["rcb3", "free", "1"]);
+    assert!(!ok && text.contains("check the port"), "{text}");
+    assert!(!text.contains("--no-reply"), "{text}");
+    // An RCB-3 on the port of an RCB-4 command only shows as silence.
+    let (ok, text, _) = run(Model::Rcb3, &["rcb4", "free", "0"]);
+    assert!(!ok && text.contains("--no-reply"), "{text}");
+    assert!(text.contains("make sure of the port"), "{text}");
+}
+
+// The board answers; that says nothing about torque.
+#[test]
+fn an_answered_free_is_not_reported_as_limp() {
+    for (model, args) in [
+        (Model::Rcb4, &["rcb4", "free", "0"][..]),
+        (Model::Rcb3, &["rcb3", "free", "1"]),
+    ] {
+        let (ok, text, _) = run(model, args);
+        assert!(ok && text.contains("torque off is not confirmed"), "{text}");
+    }
+}
+
+#[test]
+fn a_zero_timeout_is_refused_as_an_argument() {
+    let out = Command::new(env!("CARGO_BIN_EXE_kondo-rcb-cli"))
+        .args([
+            "--port",
+            "/nonexistent-rcb-port",
+            "--timeout",
+            "0",
+            "rcb4",
+            "version",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(text.contains("invalid value '0' for '--timeout"), "{text}");
+}

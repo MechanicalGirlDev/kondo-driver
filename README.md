@@ -76,7 +76,8 @@ in the adapter's own `main.yaml`: input `replay`/`buffer` and output
 ## RCB control boards
 
 RCB-4 uses 8E1 (115200, 625000 or 1250000 baud), RCB-3 115200 8N1. An ACK only
-says that a board accepted a frame, not that a servo moved or went limp. ROM,
+says that a board accepted a frame, not that a servo moved or went limp, and the
+CLI says so after `free`. ROM,
 EEPROM, home position, servo setting and board state writes need an explicit
 confirmation in the API and `--allow-persistent-write` in the CLI. When replies
 do not come back, `free --no-reply` still sends FREE: sent, not acknowledged. Neither
@@ -89,6 +90,23 @@ kondo-rcb-cli --port /dev/ttyUSB0 rcb4 voltage
 kondo-rcb-cli --port /dev/ttyUSB1 rcb3 version
 kondo-rcb-cli --port /dev/ttyUSB0 rcb4 free --no-reply --stop-rom 0 2
 ```
+
+## ICS changes released together with the RCB crates
+
+Code written against the earlier ICS drivers has to be checked:
+
+- `get_position` never releases torque any more; it is the ICS3.6 angle read. ICS3.5
+  callers use `read_position_by_releasing_torque` (CLI: `position get
+  --release-torque`).
+- `write_eeprom` takes an `EepromWrite` confirmation (CLI: `--confirm-power-cycled`,
+  and `--allow-baud-rate-change` to change the baud rate), and
+  `encode_write_eeprom` refuses a malformed image.
+- Replies are checked strictly: what used to decode as a value can now be an error.
+  A failed EEPROM or ID write names its stage, and `scan` returns `ScanIncomplete`
+  after a garbled reply.
+- The rotation mode flag is bit 4 of the flag byte.
+
+See "Safety behaviour" above for the limits that remain.
 
 ## Build and test
 

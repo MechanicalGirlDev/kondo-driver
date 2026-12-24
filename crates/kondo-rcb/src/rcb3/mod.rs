@@ -6,7 +6,7 @@
 //! COM: 115200 baud, 8 data bits, no parity, 1 stop bit (p.8). The host sends
 //! `0x0D`, waits for `0x0D`, then sends the command (p.8). 16 bit values are high
 //! byte first. The documents never define the checksum; it is taken as the low byte
-//! of the sum of all preceding bytes of the frame, command byte included (nop's C#
+//! of the sum of all preceding bytes of the frame, command byte included (an older C#
 //! experiment frames it so, marked unchecked there).
 
 mod command;

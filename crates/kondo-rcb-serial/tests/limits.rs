@@ -415,3 +415,89 @@ fn a_notification_is_not_taken_for_a_long_reply() {
     assert_eq!(got, Some(expected));
     assert_eq!(board.poll_notifications().unwrap().len(), 1);
 }
+
+// Item 2: the reply FE FE (step 254) and the note behind it also read as "a
+// notification, then ...". Two readings are an error, never a guess.
+#[test]
+fn a_reply_that_is_also_a_notification_is_not_guessed() {
+    // FE FE + 7 zero bytes + (FE+FE) & 7F = 7C is a valid analog notification whose
+    // third byte starts another notification.
+    let line = [0xFE, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0x79, 0x01, 0x01];
+    let (mut board, _, _) = hand(vec![vec![data(&[0x0D])], vec![data(&line)]], 500);
+    board.assume_synchronized();
+    let got = board.execute(&C3::GetScenarioStep {
+        scenario: 0,
+        step: 0,
+    });
+    assert!(matches!(got, Err(Error::Stray)), "{got:?}");
+    assert!(board.is_desynchronized());
+}
+
+// One write of the send-only path has 100 ms. Taken one byte per 30 ms, an 11 byte
+// frame needs 330 ms. Load only makes it slower.
+#[test]
+fn a_send_only_write_gets_100_ms() {
+    let (mut board, _, settings) = arm(vec![], 5000);
+    {
+        let mut s = settings.lock().unwrap();
+        s.max_write = 1;
+        s.stall = ms(30);
+    }
+    let error = board.send_free(&[ics(0)]).unwrap_err();
+    assert!(
+        matches!(error, Error::SendIncomplete { failed: 3, .. }),
+        "{error}"
+    );
+}
+
+// A movement that asks for no ACK still moves.
+#[test]
+fn an_rcb3_command_without_ack_is_unknown_when_its_write_fails() {
+    let (mut board, _, settings) = hand(vec![vec![data(&[0x0D])]], 400);
+    board.assume_synchronized();
+    {
+        let mut s = settings.lock().unwrap();
+        s.max_write = 1;
+        s.stall = ms(100);
+    }
+    let command = C3::MovePort {
+        opt: kondo_rcb::rcb3::Options::default(),
+        port: Port::channel(1).unwrap(),
+        speed: kondo_rcb::rcb3::Speed::new(1).unwrap(),
+        param: kondo_rcb::rcb3::Param::Nop,
+    };
+    let error = board.execute(&command).unwrap_err();
+    assert!(matches!(error, Error::ResultUnknown(_)), "{error}");
+}
+
+// A notification whose first four bytes pass as a reply, arriving one byte longer
+// than that reply first.
+#[test]
+fn a_notification_in_pieces_is_waited_for_beyond_the_reply_length() {
+    let note = [0xFD, 0x00, 0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x7A];
+    let reply = [0x01, 0x02, 0x03, 0x06];
+    let (mut board, _, _) = hand(
+        vec![
+            vec![data(&[0x0D])],
+            vec![data(&note[..5]), data(&note[5..]), data(&reply)],
+        ],
+        500,
+    );
+    board.assume_synchronized();
+    let got = board.execute(&C3::GetSerialPorts).unwrap();
+    let ports = PortSet::from_bytes([0x01, 0x02, 0x03]);
+    assert_eq!(got, Some(Reply::Ports(ports)));
+    assert_eq!(board.poll_notifications().unwrap().len(), 1);
+}
+
+// 625000 and 1250000 get an eighth of the timeout: a reply after 600 of 3200 ms is
+// too late. Load only makes it later.
+#[test]
+fn an_rcb4_at_a_high_baud_rate_gets_an_eighth_of_the_time() {
+    for opened in [3, 4] {
+        let mut answers = vec![vec![]; opened - 1];
+        answers.push(vec![after(600, &version4())]);
+        let (got, _) = identify(answers, 3200);
+        assert!(matches!(got, Err(Error::Timeout)), "{got:?}");
+    }
+}
