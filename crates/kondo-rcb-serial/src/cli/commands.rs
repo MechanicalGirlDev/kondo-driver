@@ -252,6 +252,9 @@ fn hint(name: &str, error: &Error) -> String {
     )
 }
 
+/// What an answered FREE may claim.
+const FREE_ACK: &str = "ACK: frame accepted, torque off is not confirmed";
+
 fn run_on_port(cli: &Cli) -> Result<()> {
     let timeout = Duration::from_millis(cli.timeout);
     match &cli.command {
@@ -322,7 +325,7 @@ fn rcb4(board: &mut Rcb4, command: &Rcb4Commands, allowed: bool) -> Result<()> {
             ..
         } => {
             board.free(&servos(ics)?)?;
-            println!("ACK");
+            println!("{FREE_ACK}");
         }
         Rcb4Commands::Free { ics, stop_rom, .. } => {
             let ics = servos(ics)?;
@@ -435,7 +438,7 @@ fn rcb3(board: &mut Rcb3, command: &Rcb3Commands, allowed: bool) -> Result<()> {
         }
         Rcb3Commands::Free { channels, .. } => {
             board.free(ports(channels)?, Speed::new(100)?)?;
-            println!("ACK");
+            println!("{FREE_ACK}");
         }
         Rcb3Commands::Stop { channels, .. } => {
             board.stop(ports(channels)?)?;

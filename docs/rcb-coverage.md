@@ -73,7 +73,7 @@ The ROM layout is addresses only: there is no parser or writer of motion data.
 
 Variants of `rcb3::Command` (table r3 p.6-7), sent with `Rcb3::execute` or
 `execute_confirmed`. All goldens are **derived** (r3 prints layouts, not frames)
-and in g3. No source outside the documents checks RCB-3 bytes. nop's C#
+and in g3. No source outside the documents checks RCB-3 bytes. An older C#
 experiment frames #7 and #22 the same way, but is marked unchecked there.
 
 | No. | Code | r3 page | Function | Test (g3) |
@@ -236,7 +236,7 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 
 | # | Where | Problem | Choice |
 | --- | --- | --- | --- |
-| 1 | cmd p.3, p.26 | Data replies print size `04h` | size = whole frame (Rcb4BaseLib; nop's run: 2 data bytes gave 5) |
+| 1 | cmd p.3, p.26 | Data replies print size `04h` | size = whole frame (Rcb4BaseLib; an earlier run on a board: 2 data bytes gave 5) |
 | 2 | fw p.16 vs fw p.3, prog p.2 | p.16 draws the assignment table at 0x0042 (ICS0) to 0x0088 (ICS35); p.3 puts timer 3 at 0x0042 and the table at 0x0044 | 0x0044 (two sources against one); raw writes from 0x0042 need confirmation. **Decide on the board before any position read or hold**: `rcb4 read-ram 0x42 74` (`read_ram(0x0042, 74)`). If p.16 is right, the first word is a servo block address and every servo read here is off by one |
 | 3 | cmd p.15 | 0x0E checksum "up to 16 bytes before the end" | 1 byte, as every other command |
 | 4 | cmd p.13 | Carry compare bit reads "1: ON 1: OFF" | 1 on, 0 off |

@@ -299,6 +299,18 @@ fn the_wrong_board_is_not_offered_the_path_that_skips_identification() {
     assert!(text.contains("make sure of the port"), "{text}");
 }
 
+// The board answers; that says nothing about torque.
+#[test]
+fn an_answered_free_is_not_reported_as_limp() {
+    for (model, args) in [
+        (Model::Rcb4, &["rcb4", "free", "0"][..]),
+        (Model::Rcb3, &["rcb3", "free", "1"]),
+    ] {
+        let (ok, text, _) = run(model, args);
+        assert!(ok && text.contains("torque off is not confirmed"), "{text}");
+    }
+}
+
 #[test]
 fn a_zero_timeout_is_refused_as_an_argument() {
     let out = Command::new(env!("CARGO_BIN_EXE_kondo-rcb-cli"))
