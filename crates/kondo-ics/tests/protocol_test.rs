@@ -220,12 +220,7 @@ fn decode_read_current_keeps_the_direction_bit() {
 }
 
 #[test]
-fn decode_read_temperature_rejects_zero() {
-    // "Temperature value 1 to 127"
-    assert!(matches!(
-        decode_read_temperature_response(&[0x21, 0x04, 0]),
-        Err(Error::InvalidTemperature(0))
-    ));
+fn decode_read_temperature_returns_the_code() {
     assert_eq!(
         decode_read_temperature_response(&[0x21, 0x04, 60])
             .unwrap()

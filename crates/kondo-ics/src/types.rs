@@ -163,7 +163,7 @@ impl Speed {
     }
 }
 
-/// Temperature value (range: 1-127, lower values mean higher temperature)
+/// Temperature value (limits 1-127, readings 0-127; lower values mean higher temperature)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Temperature(u8);
@@ -173,6 +173,18 @@ impl Temperature {
     pub const MIN: u8 = 1;
     /// Highest settable temperature limit code.
     pub const MAX: u8 = 127;
+
+    /// A temperature as reported by a servo: 0..=127.
+    ///
+    /// Manual v2.9 p.16 gives readings as 0-127, the data table on p.17 as
+    /// 1-127. A limit ([`Self::new`]) is 1-127.
+    pub const fn from_reading(value: u8) -> Result<Self> {
+        if value <= Self::MAX {
+            Ok(Self(value))
+        } else {
+            Err(Error::InvalidTemperature(value))
+        }
+    }
 
     /// Create a new Temperature
     pub const fn new(temp: u8) -> Result<Self> {
@@ -328,8 +340,12 @@ bounded_u8!(
     "Smallest punch (no extra starting torque).", "Largest punch."
 );
 bounded_u8!(
-    /// Deadband (range: 0-5, neutral zone)
-    DeadBand, 0, 5,
+    /// Deadband (range: 0-10, neutral zone)
+    ///
+    /// The documents disagree: software manual v2.9 p.4 gives 0-10 (and the KRS
+    /// manual lists factory values up to 6), the EEPROM table on p.23 gives 0-5.
+    /// The wider range is used so that factory images decode.
+    DeadBand, 0, 10,
     "Smallest dead band (most sensitive).", "Largest dead band (least sensitive)."
 );
 bounded_u8!(

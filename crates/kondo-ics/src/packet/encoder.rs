@@ -150,6 +150,10 @@ pub fn encode_write_temperature_limit(
     limit: Temperature,
     buf: &mut [u8],
 ) -> Result<usize> {
+    // A reading of 0 (`Temperature::from_reading`) is not a limit.
+    if !Temperature::is_valid(limit.value()) {
+        return Err(Error::InvalidTemperature(limit.value()));
+    }
     encode_write_byte(id, SubCommand::Temperature, limit.value(), buf)
 }
 

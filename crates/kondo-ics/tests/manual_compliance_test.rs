@@ -78,12 +78,12 @@ fn current_limit_rejects_out_of_range() {
     assert!(CurrentLimit::new(127).is_err());
 }
 
-// DeadBand range (0-5)
+// DeadBand range (0-10, manual p.4)
 
 #[test]
 fn deadband_rejects_above_5() {
-    assert!(DeadBand::new(5).is_ok());
-    assert!(DeadBand::new(6).is_err());
+    assert!(DeadBand::new(10).is_ok());
+    assert!(DeadBand::new(11).is_err());
 }
 
 // Flag bit definitions (manual p.25, "Flag Details")

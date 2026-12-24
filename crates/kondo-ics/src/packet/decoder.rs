@@ -125,7 +125,7 @@ pub fn decode_read_current_response(data: &[u8]) -> Result<Current> {
 /// # Structure
 /// - RX: [R_CMD][SC][TMP]
 pub fn decode_read_temperature_response(data: &[u8]) -> Result<Temperature> {
-    Temperature::new(read_param_byte(data, READ_REPLY, SubCommand::Temperature)?)
+    Temperature::from_reading(read_param_byte(data, READ_REPLY, SubCommand::Temperature)?)
 }
 
 /// Decode an angle read response (ICS3.6 only)

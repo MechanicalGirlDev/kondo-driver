@@ -1830,7 +1830,7 @@ mod tests {
     fn id_commands_wait_at_least_500_ms_and_restore_the_timeout() {
         let (mut port, log) = bus(true, vec![vec![0xF4]]);
         let mut tx = IcsTransaction::new(&mut port);
-        tx.read_id().unwrap();
+        let _ = tx.read_id().unwrap();
         assert_eq!(tx.timeout(), Duration::from_millis(10));
         let waited = log.lock().unwrap().longest_read_timeout;
         assert!(waited >= Duration::from_millis(500), "{waited:?}");
