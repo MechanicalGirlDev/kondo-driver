@@ -35,6 +35,7 @@ pub struct FakePort {
     /// Whether a consumed reply goes back on the end of the queue (see [`Self::repeating`]).
     repeat: bool,
     timeout: Duration,
+    baud_rate: u32,
 }
 
 impl FakePort {
@@ -63,6 +64,7 @@ impl FakePort {
             echo,
             repeat,
             timeout: Duration::from_millis(10),
+            baud_rate: 1_250_000,
         };
         (port, log)
     }
@@ -121,7 +123,7 @@ impl SerialPort for FakePort {
         Some("fake".to_string())
     }
     fn baud_rate(&self) -> serialport::Result<u32> {
-        Ok(1_250_000)
+        Ok(self.baud_rate)
     }
     fn data_bits(&self) -> serialport::Result<DataBits> {
         Ok(DataBits::Eight)
@@ -138,7 +140,8 @@ impl SerialPort for FakePort {
     fn timeout(&self) -> Duration {
         self.timeout
     }
-    fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+    fn set_baud_rate(&mut self, baud_rate: u32) -> serialport::Result<()> {
+        self.baud_rate = baud_rate;
         Ok(())
     }
     fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> {

@@ -121,6 +121,26 @@ impl<'a> IcsTransaction<'a> {
         check_echo(sent, &echo[..sent.len()])
     }
 
+    /// Servo 0 at 115200 bps replies with the command byte itself, so on a link
+    /// that echoes although `skip_echo` is set, our own frame would pass as its
+    /// reply. A frame identical to ours with more bytes behind it is that echo.
+    ///
+    /// Only bytes already received are seen; an echo whose following reply has
+    /// not arrived yet cannot be told from the servo sitting at the commanded
+    /// angle. Set `skip_echo` correctly for servo 0 at 115200 bps.
+    fn refuse_unannounced_echo(&mut self, sent: &[u8], reply: &[u8]) -> Result<()> {
+        // The header of `reply` may already be normalised, so compare the rest.
+        if reply[1..] == sent[1..]
+            && self.port.is_legacy_position(sent[0])
+            && self.port.has_pending()?
+        {
+            return Err(CliError::UnexpectedResponse(
+                "the link echoes although skip_echo is set".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, tx_buf: &[u8], rx_buf: &mut [u8]) -> Result<()> {
         if !self.skip_echo {
             self.expect_echo(tx_buf)?;
@@ -134,7 +154,7 @@ impl<'a> IcsTransaction<'a> {
         // The link echoes although the caller said it would not. A complete,
         // exact copy of our frame cannot be mistaken for anything else, so it is
         // stepped over.
-        if self.skip_echo && header[0] == tx_buf[0] {
+        if self.skip_echo && header[0] == tx_buf[0] && !self.port.is_legacy_position(tx_buf[0]) {
             let mut rest = [0u8; MAX_PACKET_SIZE];
             self.read_or_timeout(&mut rest[..tx_buf.len() - 1])?;
             check_echo(&tx_buf[1..], &rest[..tx_buf.len() - 1])?;
@@ -142,6 +162,7 @@ impl<'a> IcsTransaction<'a> {
         }
 
         let expected = tx_buf[0] & 0x7F;
+        header[0] = self.port.position_header(tx_buf[0], header[0]);
         if header[0] != expected {
             return Err(CliError::UnexpectedResponse(format!(
                 "reply header {:#04X}, expected {expected:#04X}",
@@ -150,6 +171,9 @@ impl<'a> IcsTransaction<'a> {
         }
         rx_buf[0] = header[0];
         self.read_or_timeout(&mut rx_buf[1..])?;
+        if self.skip_echo {
+            self.refuse_unannounced_echo(tx_buf, rx_buf)?;
+        }
 
         if rx_buf[1..].iter().any(|b| b & 0x80 != 0) {
             return Err(CliError::UnexpectedResponse(format!(
@@ -243,7 +267,9 @@ impl<'a> IcsTransaction<'a> {
         } else {
             // no-echo: read only the response (3 bytes) (`read_exact` waits for data to arrive)
             self.read_or_timeout(&mut rx)?;
+            self.refuse_unannounced_echo(sent, &rx)?;
         }
+        rx[0] = self.port.position_header(sent[0], rx[0]);
 
         // Return Err on anything but this servo's reply so the caller can recover
         decode_own_position(id, &rx)
@@ -332,6 +358,13 @@ impl<'a> IcsTransaction<'a> {
         }
         let skip_echo = self.skip_echo;
         let port = &*self.port;
+        // Undo the servo 0 exception in place so the split sees one header form.
+        let stride = reply_stride(skip_echo);
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(header) = buf[..got].get_mut(i * stride + stride - 3) {
+                *header = port.position_header(0x80 | id.value(), *header);
+            }
+        }
         let matched = split_batch(
             &buf[..got],
             ids,
@@ -1486,5 +1519,60 @@ mod tests {
             2
         );
         assert_eq!(out, [Some(3499), Some(7500)]);
+    }
+
+    // --- servo 0 at 115200 bps (manual p.13, p.15) ---------------------------
+
+    fn slow_bus(echo: bool, replies: Vec<Vec<u8>>) -> IcsSerialPort {
+        let (mut fake, _log) = FakePort::new(echo, replies);
+        serialport::SerialPort::set_baud_rate(&mut fake, 115_200).unwrap();
+        IcsSerialPort::from_port(Box::new(fake))
+    }
+
+    #[test]
+    fn servo_0_at_115200_answers_position_commands_with_0x80() {
+        for echo in [true, false] {
+            let reply = vec![0x80, P7500_H, P7500_L];
+            let mut port = slow_bus(echo, vec![reply.clone(), reply.clone(), reply]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(!echo);
+            let other = Position::new(9000).unwrap();
+            assert_eq!(tx.set_position(sid(0), other).unwrap().value(), 7500);
+            assert_eq!(tx.set_position_fast(sid(0), other).unwrap().value(), 7500);
+            tx.send_position_no_response(sid(0), other).unwrap();
+            let mut buf = [0u8; 6];
+            let mut out = [None; 1];
+            assert_eq!(
+                tx.read_positions_batch(&[sid(0)], &mut buf, &mut out)
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn the_0x80_header_is_accepted_for_nothing_else() {
+        // Faster links mask the MSB for servo 0 too.
+        let (mut port, _log) = bus(false, vec![vec![0x80, P7500_H, P7500_L]; 2]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.set_position(sid(0), Position::new(9000).unwrap()));
+        assert_unexpected(tx.set_position_fast(sid(0), p7500()));
+        // Other servos and other commands keep the masked header.
+        let mut port = slow_bus(false, vec![vec![0x81, P7500_H, P7500_L], vec![0xA0, 4, 30]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.set_position_fast(sid(ID1), p7500()));
+        assert_unexpected(tx.read_temperature(sid(0)));
+    }
+
+    #[test]
+    fn servo_0_at_115200_on_a_wrongly_declared_echoing_link_is_not_read_as_measured() {
+        let mut port = slow_bus(true, vec![vec![0x80, P7500_H, P7500_L]; 2]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        let other = Position::new(9000).unwrap();
+        assert_unexpected(tx.set_position(sid(0), other));
+        assert_unexpected(tx.set_position_fast(sid(0), other));
     }
 }
