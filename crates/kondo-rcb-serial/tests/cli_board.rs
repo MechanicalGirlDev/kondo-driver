@@ -286,3 +286,15 @@ fn free_without_replies_says_that_nothing_was_sent() {
         );
     }
 }
+
+// --no-reply sends without looking at the board: never offer it for the wrong one.
+#[test]
+fn the_wrong_board_is_not_offered_the_path_that_skips_identification() {
+    let (ok, text, _) = run(Model::Rcb4, &["rcb3", "free", "1"]);
+    assert!(!ok && text.contains("check the port"), "{text}");
+    assert!(!text.contains("--no-reply"), "{text}");
+    // An RCB-3 on the port of an RCB-4 command only shows as silence.
+    let (ok, text, _) = run(Model::Rcb3, &["rcb4", "free", "0"]);
+    assert!(!ok && text.contains("--no-reply"), "{text}");
+    assert!(text.contains("make sure of the port"), "{text}");
+}

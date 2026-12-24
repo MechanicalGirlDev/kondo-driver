@@ -237,12 +237,19 @@ const fn waits_for_the_board(command: &Commands) -> Option<&'static str> {
 }
 
 fn hint(name: &str, error: &Error) -> String {
+    // The send-only path does not look at the board: not for a port known to be wrong.
+    if matches!(error, Error::WrongBoard) {
+        return format!("{name} was NOT sent; check the port (see `identify`)");
+    }
     let what = if matches!(error, Error::ResultUnknown(_) | Error::Nak) {
         "was sent but not acknowledged"
     } else {
         "was NOT sent"
     };
-    format!("{name} {what}; --no-reply sends it without waiting for the board")
+    format!(
+        "{name} {what}; --no-reply sends it without waiting for the board and without \
+         checking which board is there: make sure of the port first"
+    )
 }
 
 fn run_on_port(cli: &Cli) -> Result<()> {
