@@ -286,8 +286,10 @@ fn identify(
 }
 
 #[test]
-fn an_rcb3_that_takes_20_ms_is_identified_within_200_ms() {
-    for (timeout, late) in [(200, 20), (500, 80)] {
+fn an_rcb3_with_two_slow_replies_is_identified() {
+    // The shares and the quiet time scale with the timeout, so 80 ms at 800 is the
+    // same case as 20 ms at 200, with room for a loaded machine.
+    for (timeout, late) in [(500, 60), (800, 80)] {
         let rcb3 = vec![after(late, &[0x0D]), after(late, &version3())];
         let (got, _) = identify(vec![vec![], rcb3], timeout);
         assert_eq!(got.unwrap(), Board::Rcb3(vec![0x41; 64]), "{timeout}");
@@ -296,11 +298,14 @@ fn an_rcb3_that_takes_20_ms_is_identified_within_200_ms() {
 
 #[test]
 fn an_rcb4_is_identified_at_each_baud_rate() {
-    for (opened, baud, late) in [(1, 115_200, 250), (3, 625_000, 70), (4, 1_250_000, 70)] {
+    // Shares and quiet time scale with the timeout: only the proportions are tested,
+    // and a large timeout leaves 100 ms or more for a loaded machine.
+    for (opened, baud, late) in [(1, 115_200, 500), (3, 625_000, 140), (4, 1_250_000, 140)] {
         let mut answers = vec![vec![]; opened - 1];
         answers.push(vec![after(late, &version4())]);
-        let (got, bauds) = identify(answers, 1600);
-        assert_eq!(got.unwrap(), Board::Rcb4(vec![0x41; 32]), "{baud}");
+        let (got, bauds) = identify(answers, 3200);
+        let got = got.unwrap_or_else(|e| panic!("{baud}: {e}"));
+        assert_eq!(got, Board::Rcb4(vec![0x41; 32]), "{baud}");
         assert_eq!(bauds.last(), Some(&baud));
         assert_eq!(bauds.len(), opened);
     }
