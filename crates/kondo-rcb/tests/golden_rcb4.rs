@@ -298,6 +298,35 @@ fn jump_call_return() {
     golden(Command::Return, &[0x03, 0x0D, 0x10]);
 }
 
+// cmd p.13: bit0 Z value, bit1 C value, bit2 compare Z, bit3 compare C. One flag at a
+// time, so that exchanged bits cannot cancel out. Sum of `07 0B 80 0B 00` is 0x9D.
+#[test]
+fn jump_conditions_one_flag_at_a_time() {
+    for (zero, carry, byte, sum) in [
+        (Some(true), None, 0x05, 0xA2),
+        (None, Some(true), 0x0A, 0xA7),
+        (None, Some(false), 0x08, 0xA5),
+        (Some(false), Some(true), 0x0E, 0xAB),
+    ] {
+        golden(
+            Command::Jump {
+                target: rom(0x0B80),
+                condition: Condition { zero, carry },
+            },
+            &[0x07, 0x0B, 0x80, 0x0B, 0x00, byte, sum],
+        );
+    }
+}
+
+// fw p.11: the supply voltage read, RAM 0x000C..0x0023 to COM.
+#[test]
+fn supply_voltage_read() {
+    golden(
+        ram::read(0x000C, 24).unwrap(),
+        &[0x0A, 0x00, 0x20, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x18, 0x4E],
+    );
+}
+
 // cmd p.15: [09 0E ics len tx_L tx_H rx_L rx_H sum].
 #[test]
 fn ics_exchange() {

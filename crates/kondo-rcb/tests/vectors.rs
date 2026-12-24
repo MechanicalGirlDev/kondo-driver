@@ -3,7 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 use kondo_rcb::rcb4::*;
-use std::collections::BTreeMap;
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
 
 fn bytes(hex: &str) -> Vec<u8> {
     hex.split_whitespace()

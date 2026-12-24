@@ -677,6 +677,19 @@ fn notifications_p15_p16_p17() {
     );
 }
 
+// p.15: bit 7 of the checksum is cleared. 0xFE plus eight zero bytes sums to 0xFE.
+#[test]
+fn notification_checksum_has_bit_7_cleared() {
+    let good = [0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0x7E];
+    assert_eq!(
+        Notification::decode(&good),
+        Ok(Notification::Analog { values: [0; 4] })
+    );
+    let mut uncleared = good;
+    uncleared[9] = 0xFE;
+    assert!(Notification::decode(&uncleared).is_err());
+}
+
 #[test]
 fn low_speed_serial_p33() {
     let frame = ReceiverFrame {

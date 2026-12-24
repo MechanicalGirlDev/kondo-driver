@@ -121,7 +121,9 @@ impl Rcb4 {
         } else {
             4
         };
-        let _ = self.failed.get_or_insert(probe.code());
+        // Until it succeeds, remember this probe as the failed exchange, so that a
+        // repeated recover asks with the other one and cannot accept the late answer.
+        self.failed = Some(probe.code());
         let _stale = self.link.read_until_quiet()?;
         let mut buf = [0u8; MAX_FRAME];
         self.link.send(probe.encode(&mut buf)?)?;
