@@ -1838,4 +1838,37 @@ mod tests {
         assert!(tx.write_id(sid(20)).is_err());
         assert_eq!(tx.timeout(), Duration::from_millis(10));
     }
+
+    #[test]
+    fn a_damaged_echo_is_refused_even_before_a_good_reply() {
+        let damaged = vec![0x81, 0x3A, 0x00, 0x01, P7500_H, P7500_L];
+        let (mut port, _log) = bus(false, vec![damaged]);
+        let mut tx = IcsTransaction::new(&mut port);
+        assert_unexpected(tx.set_position_fast(sid(ID1), p7500()));
+    }
+
+    #[test]
+    fn other_servos_at_115200_still_step_over_an_unannounced_echo() {
+        let mut port = slow_bus(true, vec![vec![0x01, P7500_H, P7500_L]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.set_position(sid(ID1), p7500()).unwrap().value(), 7500);
+    }
+
+    #[test]
+    fn a_fresh_read_with_another_id_is_refused_even_if_the_image_agrees() {
+        let other = with(eeprom_image(), 57, 2);
+        let (result, sent) = write_over(other, other, other, CONFIRMED);
+        assert!(result.is_err());
+        assert_eq!(sent, READ_ONLY);
+    }
+
+    #[test]
+    fn a_valid_new_baud_rate_still_needs_to_be_asked_for() {
+        let old = eeprom_image();
+        let new = with(old, 27, 0x0); // 1.25 Mbps
+        let (result, sent) = write_over(old, new, new, CONFIRMED);
+        assert!(result.is_err());
+        assert_eq!(sent, READ_ONLY);
+    }
 }
