@@ -27,9 +27,15 @@ pub struct BusLog {
     pub longest_read_timeout: Duration,
 }
 
+/// Bytes that reach the receive buffer from a given time on.
+#[cfg(test)]
+pub(crate) type Late = Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>;
+
 /// See the module docs.
 #[derive(Debug)]
 pub struct FakePort {
+    #[cfg(test)]
+    late: Late,
     rx: RefCell<VecDeque<u8>>,
     replies: RefCell<VecDeque<Vec<u8>>>,
     log: Arc<Mutex<BusLog>>,
@@ -60,6 +66,8 @@ impl FakePort {
     fn build(echo: bool, replies: Vec<Vec<u8>>, repeat: bool) -> (Self, Arc<Mutex<BusLog>>) {
         let log = Arc::new(Mutex::new(BusLog::default()));
         let port = Self {
+            #[cfg(test)]
+            late: Late::default(),
             rx: RefCell::new(VecDeque::new()),
             replies: RefCell::new(replies.into_iter().collect()),
             log: Arc::clone(&log),
@@ -76,6 +84,27 @@ impl FakePort {
     pub fn preload(&mut self, bytes: &[u8]) {
         self.rx.borrow_mut().extend(bytes.iter().copied());
     }
+
+    /// A handle for bytes that arrive later, after the port has been handed away.
+    #[cfg(test)]
+    pub(crate) fn late(&self) -> Late {
+        Arc::clone(&self.late)
+    }
+
+    /// Move the late bytes whose time has come into the receive buffer.
+    fn arrive(&self) {
+        #[cfg(test)]
+        self.late
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(at, bytes)| {
+                let due = *at <= std::time::Instant::now();
+                if due {
+                    self.rx.borrow_mut().extend(bytes.iter().copied());
+                }
+                !due
+            });
+    }
 }
 
 impl Read for FakePort {
@@ -84,6 +113,7 @@ impl Read for FakePort {
             let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
             log.longest_read_timeout = log.longest_read_timeout.max(self.timeout);
         }
+        self.arrive();
         let mut rx = self.rx.borrow_mut();
         if rx.is_empty() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "fake port is idle"));
@@ -103,6 +133,8 @@ impl Write for FakePort {
             .unwrap_or_else(|e| e.into_inner())
             .written
             .extend_from_slice(buf);
+        // What has arrived by now is ahead of anything this write brings.
+        self.arrive();
         let mut rx = self.rx.borrow_mut();
         if self.echo {
             rx.extend(buf.iter().copied());
@@ -185,12 +217,14 @@ impl SerialPort for FakePort {
         Ok(false)
     }
     fn bytes_to_read(&self) -> serialport::Result<u32> {
+        self.arrive();
         Ok(self.rx.borrow().len() as u32)
     }
     fn bytes_to_write(&self) -> serialport::Result<u32> {
         Ok(0)
     }
     fn clear(&self, buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
+        self.arrive();
         if matches!(buffer_to_clear, ClearBuffer::Input | ClearBuffer::All) {
             self.rx.borrow_mut().clear();
         }

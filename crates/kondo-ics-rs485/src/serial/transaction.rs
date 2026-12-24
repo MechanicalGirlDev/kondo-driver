@@ -212,13 +212,22 @@ impl<'a> IcsTransaction<'a> {
     ///
     /// For high-speed control loops. Returns immediately without reading the response.
     /// To allow the RS485 bus to clear, the caller must wait for the servo to finish responding.
-    /// Discard accumulated responses with `drain_buffer()` at the start of each frame.
+    ///
+    /// The first command after a batch read (or a drain) starts a new batch and
+    /// discards all unread input first, so that a reply which came too late for
+    /// the last batch is not read as one of this batch. This costs two local
+    /// calls on the port and no time on the bus. A caller that never reads the
+    /// replies still has to discard them with `drain_buffer()`.
     pub fn send_position_no_response(&mut self, id: ServoId, pos: Position) -> Result<()> {
         let mut tx_buf = [0u8; 3];
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
+        if !self.port.batch_open() {
+            self.port.drain_input_buffer()?;
+        }
         self.port.write(&tx_buf[..tx_len])?;
         self.port.flush()?;
         self.port.note_unanswered(id.value(), tx_buf);
+        self.port.set_batch_open(true);
         Ok(())
     }
 
@@ -311,6 +320,23 @@ impl<'a> IcsTransaction<'a> {
     /// The return value is the number of responses whose IDs match **consecutively from the start**. If even one response is missing, subsequent
     /// byte boundaries shift completely, causing the adjacent servo's position to be read as our own, so
     /// stop at the first mismatch (`decode_own_position` for the same reason).
+    ///
+    /// The whole batch is refused (return value 0, `out` cleared) if bytes are
+    /// still waiting although every servo seemed to answer, or if the reply of
+    /// servo 0 at 115200 bps is identical to its command while bytes are
+    /// waiting (an echo with `skip_echo` set): the slices are then not where
+    /// they were taken to be.
+    ///
+    /// What cannot be detected, because ICS replies carry no sequence number:
+    ///
+    /// - on a link without echo, a late reply of the same servo that arrives
+    ///   after the batch's first command was sent stands in for the current one.
+    ///   If the current one has not arrived by the time of this read, the angle
+    ///   returned is an old one. The next batch discards the leftover, provided
+    ///   it has arrived by then; a caller that starts batches faster than
+    ///   replies arrive can stay one reply behind.
+    /// - for servo 0 at 115200 bps with a wrong `skip_echo`, an echo whose reply
+    ///   has not arrived yet is returned as the angle.
     pub fn read_positions_batch(
         &mut self,
         ids: &[ServoId],
@@ -352,13 +378,17 @@ impl<'a> IcsTransaction<'a> {
 
         // Collect until timeout. `read_exact` discards how many bytes arrived if the read is interrupted, so
         // use a `read` loop here to salvage whatever we can from partial responses.
+        self.port.set_batch_open(false);
         let mut got = 0;
         while got < want {
             match self.port.read(&mut buf[got..want]) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if IcsSerialPort::is_timeout_error(&e) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.port.mark_stale();
+                    return Err(e);
+                }
             }
         }
         let skip_echo = self.skip_echo;
@@ -378,6 +408,23 @@ impl<'a> IcsTransaction<'a> {
             out,
             convert,
         );
+        // Bytes behind a complete batch, or behind a slice that could be our own
+        // echo (servo 0 at 115200 bps), mean the slices are not the replies.
+        let echo_like = skip_echo
+            && ids
+                .iter()
+                .zip(buf[..got].chunks_exact(3))
+                .any(|(id, slice)| {
+                    port.unanswered(id.value()).is_some_and(|sent| {
+                        port.is_legacy_position(sent[0]) && slice[1..] == sent[1..]
+                    })
+                });
+        let matched = if (matched == ids.len() || echo_like) && self.port.has_pending()? {
+            out.iter_mut().for_each(|slot| *slot = None);
+            0
+        } else {
+            matched
+        };
         if matched < ids.len() {
             self.port.mark_stale();
         }
@@ -1520,10 +1567,11 @@ mod tests {
 
     #[test]
     fn batch_read_checks_the_echo_against_what_was_sent() {
-        // Six stale bytes that look like an echo+reply pair of an earlier command.
-        let (mut fake, _log) = FakePort::new(true, vec![vec![0x01, 0x3B, 0x30]]);
-        fake.preload(&[0x81, P7500_H, P7500_L, 0x01, P7500_H, P7500_L]);
-        let mut port = IcsSerialPort::from_port(Box::new(fake));
+        // Where the echo belongs sits the frame of an earlier command.
+        let (mut port, _log) = bus(
+            false,
+            vec![[0x81, P7500_H, P7500_L, 0x01, 0x3B, 0x30].into()],
+        );
         let mut tx = IcsTransaction::new(&mut port);
         let ids = [sid(ID1)];
         tx.send_position_no_response(ids[0], Position::new(9000).unwrap())
@@ -1870,5 +1918,99 @@ mod tests {
         let (result, sent) = write_over(old, new, new, CONFIRMED);
         assert!(result.is_err());
         assert_eq!(sent, READ_ONLY);
+    }
+
+    // --- a batch must not hand out an earlier cycle's angle ----------------------
+
+    fn late_bus(replies: Vec<Vec<u8>>) -> (IcsSerialPort, crate::serial::fake::Late) {
+        let (fake, _log) = FakePort::new(false, replies);
+        let late = fake.late();
+        (IcsSerialPort::from_port(Box::new(fake)), late)
+    }
+
+    fn arrives(late: &crate::serial::fake::Late, after: Duration, bytes: &[u8]) {
+        let at = std::time::Instant::now() + after;
+        late.lock().unwrap().push((at, bytes.to_vec()));
+    }
+
+    /// One batch cycle: send to every servo, then read.
+    fn cycle(tx: &mut IcsTransaction<'_>, ids: &[u8]) -> (usize, Vec<Option<u16>>) {
+        let ids: Vec<ServoId> = ids.iter().copied().map(sid).collect();
+        for id in &ids {
+            tx.send_position_no_response(*id, Position::new(9000).unwrap())
+                .unwrap();
+        }
+        let mut buf = vec![0u8; ids.len() * 6];
+        let mut out = vec![None; ids.len()];
+        let n = tx
+            .read_positions_batch_raw(&ids, &mut buf, &mut out)
+            .unwrap();
+        (n, out)
+    }
+
+    const R7500: [u8; 3] = [0x01, 0x3A, 0x4C];
+    const R7600: [u8; 3] = [0x01, 0x3B, 0x30];
+    const R7700: [u8; 3] = [0x01, 0x3C, 0x14];
+
+    #[test]
+    fn a_reply_that_arrives_between_batches_is_not_read_as_the_next_one() {
+        let (mut port, late) = late_bus(vec![vec![], R7600.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(cycle(&mut tx, &[ID1]).0, 0);
+        arrives(&late, Duration::ZERO, &R7500);
+        assert_eq!(cycle(&mut tx, &[ID1]), (1, vec![Some(7600)]));
+    }
+
+    #[test]
+    fn a_batch_shifted_by_a_late_reply_recovers_at_the_next_one() {
+        // The first cycle cannot know that its reply is a late one; the reply it
+        // should have read lands afterwards and must not become the next angle.
+        let (mut port, late) = late_bus(vec![R7500.to_vec(), R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(cycle(&mut tx, &[ID1]), (1, vec![Some(7500)]));
+        arrives(&late, Duration::ZERO, &R7600);
+        assert_eq!(cycle(&mut tx, &[ID1]), (1, vec![Some(7700)]));
+    }
+
+    #[test]
+    fn a_batch_with_bytes_left_over_is_refused_whole() {
+        let both = [R7500, R7600].concat();
+        let (mut port, _late) = late_bus(vec![both, R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(cycle(&mut tx, &[ID1]), (0, vec![None]));
+        assert_eq!(cycle(&mut tx, &[ID1]), (1, vec![Some(7700)]));
+    }
+
+    #[test]
+    fn a_batch_does_not_take_the_echo_of_servo_0_for_its_angle() {
+        for ids in [&[0u8][..], &[0, 1][..]] {
+            let mut port = slow_bus(true, vec![vec![0x80, P7500_H, P7500_L], R7600.to_vec()]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            assert_eq!(cycle(&mut tx, ids), (0, vec![None; ids.len()]), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn servo_0_resting_at_the_commanded_angle_is_accepted() {
+        // Its reply is byte for byte the command; with nothing behind it, it is
+        // the reply.
+        let at_target = vec![0x80, P7500_H, P7500_L];
+        let mut port = slow_bus(false, vec![at_target; 3]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.set_position(sid(0), p7500()).unwrap().value(), 7500);
+        assert_eq!(tx.set_position_fast(sid(0), p7500()).unwrap().value(), 7500);
+        tx.send_position_no_response(sid(0), p7500()).unwrap();
+        let mut buf = [0u8; 3];
+        let mut out = [None; 1];
+        assert_eq!(
+            tx.read_positions_batch(&[sid(0)], &mut buf, &mut out)
+                .unwrap(),
+            1
+        );
     }
 }

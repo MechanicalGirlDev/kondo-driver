@@ -21,6 +21,8 @@ pub struct IcsSerialPort {
     port: Box<dyn SerialPort>,
     /// A reply was refused or missing, so bytes of it may still arrive.
     stale: bool,
+    /// Position frames of a batch have been sent and their replies not read yet.
+    batch_open: bool,
     /// Last position frame written without reading its reply, per servo ID.
     unanswered: [Option<[u8; 3]>; 32],
     /// Opened at 115200 bps, where servo 0 does not mask its position reply.
@@ -49,6 +51,7 @@ impl IcsSerialPort {
             ram_written: 0,
             port,
             stale: false,
+            batch_open: false,
             unanswered: [None; 32],
         }
     }
@@ -107,6 +110,16 @@ impl IcsSerialPort {
     /// Whether [`Self::mark_stale`] was called since the last drain.
     pub(crate) fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    /// Note whether a batch is waiting for its replies.
+    pub(crate) fn set_batch_open(&mut self, open: bool) {
+        self.batch_open = open;
+    }
+
+    /// Whether [`Self::set_batch_open`] said so, with no drain since.
+    pub(crate) fn batch_open(&self) -> bool {
+        self.batch_open
     }
 
     /// Remember a position frame whose reply is read later (batch mode).
@@ -174,6 +187,7 @@ impl IcsSerialPort {
             let _ = self.port.read(&mut discard);
         }
         self.stale = false;
+        self.batch_open = false;
         Ok(())
     }
 
