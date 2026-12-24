@@ -7,6 +7,9 @@ transport and command-line tool.
 
 - `kondo-ics`: `no_std` protocol types, encoding, and decoding.
 - `kondo-ics-rs485`: serial transport, reusable transaction API, and `kondo-ics-cli`.
+- `kondo-rcb`: `no_std` types, encoding, and decoding of the RCB-4 and RCB-3
+  control-board protocols.
+- `kondo-rcb-serial`: transport for both boards and `kondo-rcb-cli`.
 
 The RS-485 crate's `testing` feature exposes its in-memory fake port for
 downstream integration tests.
@@ -31,6 +34,21 @@ in the adapter's own `main.yaml`: input `replay`/`buffer` and output
 `qos`/`retention`. Callers reuse it through `source` and wire inputs with
 `from`, without repeating child outputs.
 
+## RCB control boards
+
+RCB-4 uses 8E1 (115200, 625000 or 1250000 baud), RCB-3 115200 8N1. An ACK only
+says that a board accepted a frame, not that a servo moved or went limp. ROM,
+EEPROM, home position, servo setting and board state writes need an explicit
+confirmation in the API and `--allow-persistent-write` in the CLI. Neither
+protocol has been run against a board by these crates; see
+[the coverage table](docs/rcb-coverage.md) for what rests on interpretation.
+
+```sh
+kondo-rcb-cli --port /dev/ttyUSB0 identify
+kondo-rcb-cli --port /dev/ttyUSB0 rcb4 voltage
+kondo-rcb-cli --port /dev/ttyUSB1 rcb3 version
+```
+
 ## Build and test
 
 Install Rust 1.97 and the platform serial-port build requirements. On Debian or
@@ -41,6 +59,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo check -p kondo-ics --no-default-features
+cargo check -p kondo-rcb --no-default-features
 ```
 
 ## License and attribution
