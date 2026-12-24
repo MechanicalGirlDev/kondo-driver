@@ -639,6 +639,11 @@ impl<'a> IcsTransaction<'a> {
     ///    on the baud rate unless `confirm` allows changing it;
     /// 4. after the write, the EEPROM is read back and compared.
     ///
+    /// `Ok` does **not** show that the non-volatile memory was changed. An
+    /// EEPROM read returns the servo's RAM copy (manual v2.9 p.16), and so does
+    /// the read-back of step 4. Power-cycle the servo and read the EEPROM again
+    /// to verify the write.
+    ///
     /// Apart from the refusals above, a failure to reach or read the servo is a
     /// [`CliError::WriteFailed`]. Its [`WriteStage`] says whether
     /// the servo may have been changed: after [`WriteStage::Acknowledge`] or

@@ -361,7 +361,11 @@ pub fn execute_eeprom(tx: &mut IcsTransaction, cmd: &EepromCommands, verbose: bo
                 change_baud_rate: *allow_baud_rate_change,
             };
             tx.write_eeprom(servo_id, &eeprom, confirm)?;
-            println!("EEPROM write complete and read back");
+            println!("EEPROM write acknowledged and read back from the servo's RAM");
+            println!(
+                "This does not show that the non-volatile memory changed: \
+                 power-cycle the servo and read the EEPROM again"
+            );
         }
 
         EepromCommands::Dump { id } => {

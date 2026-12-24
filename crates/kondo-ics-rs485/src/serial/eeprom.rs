@@ -69,8 +69,9 @@ pub(super) fn check_change(
     Ok(())
 }
 
-/// Whether a read-back shows the written image. The FREE flag is read-only and
-/// reports the servo's state (p.25), so it is not compared.
+/// Whether a read-back shows the written image. The read returns RAM (p.16), so
+/// this says nothing about the non-volatile memory. The FREE flag is read-only
+/// and reports the servo's state (p.25), so it is not compared.
 pub(super) fn matches_written(written: &Eeprom, read: &Eeprom) -> bool {
     let mut read = *read.as_bytes();
     read[FLAGS_LOW] &= !FREE_BIT;
