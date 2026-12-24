@@ -11,6 +11,45 @@ transport and command-line tool.
 The RS-485 crate's `testing` feature exposes its in-memory fake port for
 downstream integration tests.
 
+## Safety behaviour
+
+- A reply is a value only if it answers the frame that was sent: the echo (when
+  the link has one), the reply header, the sub-command and the 7-bit data bytes
+  are checked. Anything else is an error. The synchronised calls and each new
+  batch discard unread input first; `set_position_fast` does so after an error.
+- ICS replies have no sequence number. On a link without echo, a late reply of
+  the same servo that arrives after a call (or batch) has started cannot be told
+  from the current one. A batch discards a leftover at the next cycle, if it has
+  arrived by then. With several servos, a late reply that arrives just after the
+  discard is returned as the angle even if the current reply is right behind it.
+- A batch is refused as a whole when bytes are left over after all replies. A link
+  that adds a byte behind every reply therefore gets no batch reading at all; use
+  the single calls there.
+- On a link without echo, a noise byte `0x00` in front of the reply of servo 0
+  reads as an angle below 128. It is refused if the rest of the reply has
+  arrived; a limp servo turned there sends the same bytes.
+- Servo 0 at 115200 bps answers a position command with the command byte. With
+  `skip_echo` set on a link that echoes, the echo is refused only when the reply
+  behind it has already arrived. Set `skip_echo` correctly.
+- `get_position` is the ICS3.6 angle read and never releases torque. For ICS3.5,
+  `read_position_by_releasing_torque` (CLI: `position get --release-torque`)
+  leaves the servo limp.
+- A limp servo can report 0..=16383. Typed methods return `InvalidPosition`
+  outside the command range; the `_raw` methods return the angle.
+- Reading EEPROM returns the RAM copy (manual v2.9 p.16). Power-cycle the servo
+  after any parameter write before a read-modify-write. `write_eeprom` requires
+  that confirmation, refuses after RAM writes through the same port (also after
+  an ID change), protects the reserved bytes, ID and baud rate, and reads the
+  image back.
+- **The read-back does not show that the EEPROM changed**, because it reads the
+  same RAM copy. Power-cycle the servo and read the EEPROM again to verify.
+- A failed EEPROM or ID write names its stage (`WriteStage`). If the write may
+  have happened, the servo's state is unknown: power-cycle it and read it again.
+  The library does not remember the failure and does not refuse a second attempt.
+- `scan` asks every ID and returns `ScanIncomplete` if one answered with a
+  garbled reply.
+- ID commands are for a single connected servo.
+
 ## Reiny 0.8 integration
 
 Keep `kondo-ics` dependency-free and usable with `no_std`; keep

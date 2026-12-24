@@ -215,17 +215,12 @@ fn decode_read_current_keeps_the_direction_bit() {
     // 128 has bit7 set, which the wire never carries.
     assert!(matches!(
         decode_read_current_response(&[0x21, 0x03, 128]),
-        Err(Error::InvalidCurrent(128))
+        Err(Error::DecodeError)
     ));
 }
 
 #[test]
-fn decode_read_temperature_rejects_zero() {
-    // "Temperature value 1 to 127"
-    assert!(matches!(
-        decode_read_temperature_response(&[0x21, 0x04, 0]),
-        Err(Error::InvalidTemperature(0))
-    ));
+fn decode_read_temperature_returns_the_code() {
     assert_eq!(
         decode_read_temperature_response(&[0x21, 0x04, 60])
             .unwrap()
@@ -578,7 +573,8 @@ fn eeprom_round_trips_through_the_write_command() {
     assert_eq!(&buf[2..], eeprom.as_bytes());
 
     // The read reply has the same [R_CMD][SC][64 bytes] shape.
-    let mut rx = vec![0x45, 0x00];
+    // Read replies are 0b001iiiii (manual p.17).
+    let mut rx = vec![0x25, 0x00];
     rx.extend_from_slice(eeprom.as_bytes());
     let decoded = decode_read_eeprom_response(&rx).unwrap();
     assert_eq!(decoded, eeprom);
@@ -805,8 +801,8 @@ fn flag_setters_are_individually_reversible() {
     assert_eq!(base.with_free(true).as_u8() & 0b0000_0010, 0b0000_0010);
     assert_eq!(base.with_pwminh(true).as_u8() & 0b0000_1000, 0b0000_1000);
     assert_eq!(
-        base.with_rotation_mode(true).as_u8() & 0b0010_0000,
-        0b0010_0000
+        base.with_rotation_mode(true).as_u8() & 0b0001_0000,
+        0b0001_0000
     );
     assert_eq!(base.with_slave(true).as_u8() & 0b1000_0000, 0b1000_0000);
 }

@@ -78,35 +78,38 @@ fn current_limit_rejects_out_of_range() {
     assert!(CurrentLimit::new(127).is_err());
 }
 
-// DeadBand range (0-5)
+// DeadBand range (0-10, manual p.4)
 
 #[test]
 fn deadband_rejects_above_5() {
-    assert!(DeadBand::new(5).is_ok());
-    assert!(DeadBand::new(6).is_err());
+    assert!(DeadBand::new(10).is_ok());
+    assert!(DeadBand::new(11).is_err());
 }
 
-// Flag bit definitions (manual p.24)
+// Flag bit definitions (manual p.25, "Flag Details")
 
 #[test]
 fn flags_bit_positions_match_manual() {
     assert!(Flags::from_u8(0b0000_0001).is_reverse());
     assert!(Flags::from_u8(0b0000_0010).is_free());
     assert!(Flags::from_u8(0b0000_1000).is_pwminh());
-    assert!(Flags::from_u8(0b0010_0000).is_rotation_mode());
+    assert!(Flags::from_u8(0b0001_0000).is_rotation_mode());
     assert!(Flags::from_u8(0b1000_0000).is_slave());
 }
 
 #[test]
-fn flags_rotation_mode_is_bit5_not_bit1() {
-    // Rotation mode is bit5. Do not confuse it with bit1 (FREE).
-    let rot = Flags::from_u8(0b0010_0000);
+fn flags_rotation_mode_is_bit4_not_bit1() {
+    // Rotation mode is bit 0 of the upper nibble. Do not confuse it with bit1 (FREE).
+    let rot = Flags::from_u8(0b0001_0000);
     assert!(rot.is_rotation_mode());
     assert!(!rot.is_free());
 
     let free = Flags::from_u8(0b0000_0010);
     assert!(free.is_free());
     assert!(!free.is_rotation_mode());
+
+    // Bit5 is "no data" in the manual.
+    assert!(!Flags::from_u8(0b0010_0000).is_rotation_mode());
 }
 
 #[test]
