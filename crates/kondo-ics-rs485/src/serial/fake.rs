@@ -98,7 +98,7 @@ impl FakePort {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(at, bytes)| {
-                let due = *at <= std::time::Instant::now();
+                let due = *at <= std::time::Instant::now() && !bytes.is_empty();
                 if due {
                     self.rx.borrow_mut().extend(bytes.iter().copied());
                 }
@@ -114,6 +114,15 @@ impl Read for FakePort {
             log.longest_read_timeout = log.longest_read_timeout.max(self.timeout);
         }
         self.arrive();
+        #[cfg(test)]
+        {
+            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+            // What is left of an empty entry once it is due: a failing port.
+            if let Some(i) = late.iter().position(|(_, bytes)| bytes.is_empty()) {
+                let _ = late.remove(i);
+                return Err(io::Error::other("fake port failure"));
+            }
+        }
         let mut rx = self.rx.borrow_mut();
         if rx.is_empty() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "fake port is idle"));

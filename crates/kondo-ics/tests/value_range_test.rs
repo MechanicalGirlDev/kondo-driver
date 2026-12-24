@@ -44,3 +44,9 @@ fn id_and_user_offset_are_read_from_their_own_bytes() {
     assert_eq!(eeprom.user_offset().value(), -1);
     assert_eq!(eeprom.id().map(ServoId::value), Ok(19));
 }
+
+#[test]
+fn the_highest_temperature_reading_is_accepted() {
+    let read = decode_read_temperature_response(&[0x21, 0x04, 127]).expect("reading");
+    assert_eq!(read.value(), 127);
+}

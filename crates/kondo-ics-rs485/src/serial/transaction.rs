@@ -2273,4 +2273,144 @@ mod tests {
         assert!(text.contains("answered: 1, 3"), "{text}");
         assert_eq!(written(&log).len(), 10, "all five were asked");
     }
+
+    // --- checks that no earlier test would miss ----------------------------------
+
+    #[test]
+    fn only_servo_0_at_115200_can_be_mistaken_for_its_echo() {
+        // Another servo resting at the commanded angle, with a byte behind it.
+        let reply = vec![0x01, P7500_H, P7500_L, 0x00];
+        let mut port = slow_bus(false, vec![reply.clone(), reply]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.set_position(sid(ID1), p7500()).unwrap().value(), 7500);
+        tx.drain_buffer().unwrap();
+        assert_eq!(
+            tx.set_position_fast(sid(ID1), p7500()).unwrap().value(),
+            7500
+        );
+    }
+
+    #[test]
+    fn the_post_flush_delay_is_waited_out_before_reading() {
+        let delay = Duration::from_millis(30);
+        let (mut port, _log) = bus(false, vec![vec![0x01, P7500_H, P7500_L], vec![0xF4]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        tx.set_post_flush_delay_us(30_000);
+        let start = std::time::Instant::now();
+        let _ = tx.set_position(sid(ID1), p7500()).unwrap();
+        assert!(start.elapsed() >= delay, "{:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let _ = tx.read_id().unwrap();
+        assert!(start.elapsed() >= delay + ID_QUIET, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_second_byte_shortly_after_the_id_reply_is_still_seen() {
+        let (mut port, late) = late_bus(vec![vec![0xFF, 0x00, 0x00, 0x00, 0xF4]]);
+        // Echo and first byte are there at once, the next byte 5 ms later.
+        arrives(&late, Duration::from_millis(5), &[0x00]);
+        assert_unexpected(IcsTransaction::new(&mut port).read_id());
+    }
+
+    #[test]
+    fn a_failed_batch_makes_the_fast_path_drain() {
+        let (mut port, late) = late_bus(vec![vec![0x02, P7500_H, P7500_L], R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(cycle(&mut tx, &[ID1]).0, 0);
+        arrives(&late, Duration::ZERO, &R7500);
+        assert_eq!(tx.set_position_fast_raw(sid(ID1), p7500()).unwrap(), 7700);
+    }
+
+    #[test]
+    fn a_failed_id_command_makes_the_fast_path_drain() {
+        let (mut port, late) = late_bus(vec![vec![], R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        // No echo and no reply.
+        tx.set_skip_echo(true);
+        assert!(tx.read_id().is_err());
+        arrives(&late, Duration::ZERO, &R7500);
+        assert_eq!(tx.set_position_fast_raw(sid(ID1), p7500()).unwrap(), 7700);
+    }
+
+    #[test]
+    fn a_drain_ends_the_stale_state() {
+        let (mut port, _log) = bus(false, vec![vec![], R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert!(tx.set_position_fast(sid(ID1), p7500()).is_err());
+        let _ = tx.set_position_fast(sid(ID1), p7500()).unwrap();
+        assert!(!port.is_stale());
+    }
+
+    #[test]
+    fn the_free_flag_of_the_written_image_is_not_compared_either() {
+        let image = with(eeprom_image(), 4, 0x3);
+        // The image was read while the servo was free; it no longer is.
+        write_over(eeprom_image(), with(image, 15, 0x6), image, CONFIRMED)
+            .0
+            .unwrap();
+    }
+
+    #[test]
+    fn a_good_prefix_survives_noise_later_in_the_batch() {
+        // Bytes wait behind the batch, but nothing says the slices before the
+        // noise are not replies: not on a fast bus, not for servo 0 reporting
+        // another angle than commanded, not on an echoing link.
+        let noisy = vec![0x00, 0x02, P7500_H, P7500_L];
+        // The angle each case's first servo reports; `cycle` commands 9000.
+        for (first, slow, echo, angle) in [
+            (1u8, false, false, 9000u16),
+            (0, true, false, 7500),
+            (0, true, true, 9000),
+        ] {
+            let header = if first == 0 && slow { 0x80 } else { first };
+            let reply = vec![header, (angle >> 7) as u8, (angle & 0x7F) as u8];
+            let replies = vec![reply, noisy.clone()];
+            let mut port = if slow {
+                slow_bus(echo, replies)
+            } else {
+                bus(echo, replies).0
+            };
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(!echo);
+            assert_eq!(
+                cycle(&mut tx, &[first, 2]),
+                (1, vec![Some(angle), None]),
+                "first {first}, slow {slow}, echo {echo}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drain_by_the_caller_lets_the_next_batch_drain_again() {
+        let (mut port, late) = late_bus(vec![vec![], R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        // Sent and never read.
+        tx.send_position_no_response(sid(ID1), p7500()).unwrap();
+        tx.drain_buffer().unwrap();
+        arrives(&late, Duration::ZERO, &R7500);
+        assert_eq!(cycle(&mut tx, &[ID1]), (1, vec![Some(7700)]));
+    }
+
+    #[test]
+    fn a_batch_read_that_fails_on_the_port_makes_the_fast_path_drain() {
+        let (mut port, late) = late_bus(vec![vec![], R7700.to_vec()]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        tx.send_position_no_response(sid(ID1), p7500()).unwrap();
+        // An empty late entry makes the next read fail.
+        arrives(&late, Duration::ZERO, &[]);
+        let mut buf = [0u8; 3];
+        let mut out = [None; 1];
+        assert!(matches!(
+            tx.read_positions_batch_raw(&[sid(ID1)], &mut buf, &mut out),
+            Err(CliError::Io(_))
+        ));
+        arrives(&late, Duration::ZERO, &R7500);
+        assert_eq!(tx.set_position_fast_raw(sid(ID1), p7500()).unwrap(), 7700);
+    }
 }
