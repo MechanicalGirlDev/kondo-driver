@@ -1,6 +1,6 @@
 //! ICS transaction processing
 
-use crate::error::{CliError, Result};
+use crate::error::{CliError, Result, WriteStage};
 use crate::serial::IcsSerialPort;
 use crate::serial::eeprom::{self, EepromWrite};
 use core::time::Duration;
@@ -639,8 +639,11 @@ impl<'a> IcsTransaction<'a> {
     ///    on the baud rate unless `confirm` allows changing it;
     /// 4. after the write, the EEPROM is read back and compared.
     ///
-    /// An error from step 4 means the write was acknowledged: do not assume the
-    /// old contents are still there.
+    /// Apart from the refusals above, a failure to reach or read the servo is a
+    /// [`CliError::WriteFailed`]. Its [`WriteStage`] says whether
+    /// the servo may have been changed: after [`WriteStage::Acknowledge`] or
+    /// [`WriteStage::ReadBack`] do not assume the old or the new contents;
+    /// power-cycle the servo and read it again.
     pub fn write_eeprom(
         &mut self,
         id: ServoId,
@@ -663,21 +666,27 @@ impl<'a> IcsTransaction<'a> {
         }
         let mut tx_buf = [0u8; 66]; // CMD + SC + 64bytes
         let tx_len = encode_write_eeprom(id, eeprom, &mut tx_buf)?;
-        let current = self.read_eeprom(id)?;
+        let current = self
+            .read_eeprom(id)
+            .map_err(CliError::write_failed(WriteStage::ReadBeforeWrite))?;
         eeprom::check_change(id, &current, eeprom, confirm)?;
 
         let mut rx_buf = [0u8; 2]; // R_CMD + SC
-        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)
+            .and_then(|()| Ok(decode_write_eeprom_response(&rx_buf)?))
+            .map_err(CliError::write_failed(WriteStage::Acknowledge))?;
 
-        decode_write_eeprom_response(&rx_buf)?;
-
-        let after = self.read_eeprom(id)?;
-        if !eeprom::matches_written(eeprom, &after) {
-            return Err(CliError::UnexpectedResponse(
-                "EEPROM read back after the write differs from the image written".into(),
-            ));
-        }
-        Ok(())
+        self.read_eeprom(id)
+            .and_then(|after| {
+                if eeprom::matches_written(eeprom, &after) {
+                    Ok(())
+                } else {
+                    Err(CliError::UnexpectedResponse(
+                        "EEPROM read back after the write differs from the image written".into(),
+                    ))
+                }
+            })
+            .map_err(CliError::write_failed(WriteStage::ReadBack))
     }
 
     // Generic commands (virtual memory map / non-servo devices)
@@ -776,20 +785,26 @@ impl<'a> IcsTransaction<'a> {
     }
 
     /// Write the ID (1:1 connection only)
+    ///
+    /// A failure after the frame went out is [`CliError::WriteFailed`] with
+    /// [`WriteStage::IdAcknowledge`]: the ID may have been changed.
     pub fn write_id(&mut self, new_id: ServoId) -> Result<ServoId> {
         let mut tx_buf = [0u8; 4];
         let tx_len = encode_write_id(new_id, &mut tx_buf)?;
 
-        let r_cmd = self.id_transaction(&tx_buf[..tx_len])?;
-        let written_id = decode_write_id_response(&[r_cmd])?;
-        if written_id != new_id {
-            return Err(CliError::UnexpectedResponse(format!(
-                "wrote ID {} but the reply says {}",
-                new_id.value(),
-                written_id.value()
-            )));
-        }
-        Ok(written_id)
+        self.id_transaction(&tx_buf[..tx_len])
+            .and_then(|r_cmd| {
+                let written_id = decode_write_id_response(&[r_cmd])?;
+                if written_id != new_id {
+                    return Err(CliError::UnexpectedResponse(format!(
+                        "wrote ID {} but the reply says {}",
+                        new_id.value(),
+                        written_id.value()
+                    )));
+                }
+                Ok(written_id)
+            })
+            .map_err(CliError::write_failed(WriteStage::IdAcknowledge))
     }
 
     // Utilities
@@ -1475,6 +1490,15 @@ mod tests {
         assert!(matches!(r, Err(CliError::UnexpectedResponse(_))), "{r:?}");
     }
 
+    /// The write failed at `stage` because of a reply that was refused.
+    fn assert_failed_at<T: core::fmt::Debug>(r: Result<T>, stage: WriteStage) {
+        assert!(
+            matches!(&r, Err(CliError::WriteFailed { stage: at, source })
+                if *at == stage && matches!(**source, CliError::UnexpectedResponse(_))),
+            "{r:?}"
+        );
+    }
+
     /// Port with leftovers of an earlier transaction already in the receive buffer.
     fn bus_with_leftover(echo: bool, leftover: &[u8], replies: Vec<Vec<u8>>) -> IcsSerialPort {
         let (mut fake, _log) = FakePort::new(echo, replies);
@@ -1854,10 +1878,7 @@ mod tests {
         let old = eeprom_image();
         let new = with(old, 4, 0x3);
         let (result, _) = write_over(old, new, old, CONFIRMED);
-        assert!(
-            matches!(result, Err(CliError::UnexpectedResponse(_))),
-            "{result:?}"
-        );
+        assert_failed_at(result, WriteStage::ReadBack);
         // The FREE flag is read-only and follows the servo's state (p.25).
         write_over(old, new, with(new, 15, 0x6), CONFIRMED)
             .0
@@ -1902,7 +1923,7 @@ mod tests {
         let (mut port, _log) = bus(true, vec![vec![]]);
         let mut tx = IcsTransaction::new(&mut port);
         tx.set_skip_echo(true);
-        assert_unexpected(tx.write_id(sid(5)));
+        assert_failed_at(tx.write_id(sid(5)), WriteStage::IdAcknowledge);
     }
 
     #[test]
@@ -1913,7 +1934,10 @@ mod tests {
         }
         // The servo answers with another ID than the one written.
         let (mut port, _log) = bus(true, vec![vec![0xE3]]);
-        assert_unexpected(IcsTransaction::new(&mut port).write_id(sid(20)));
+        assert_failed_at(
+            IcsTransaction::new(&mut port).write_id(sid(20)),
+            WriteStage::IdAcknowledge,
+        );
         // Something else than our frame comes back as the echo.
         let (mut port, _log) = bus(false, vec![vec![0xFF, 0x00, 0x00, 0x01, 0xF4]]);
         assert_unexpected(IcsTransaction::new(&mut port).read_id());
@@ -2108,6 +2132,61 @@ mod tests {
                 7500,
                 "typed: {typed}"
             );
+        }
+    }
+
+    // --- a failed persistent write says where it failed --------------------------
+
+    /// Run an EEPROM write of a changed speed against a servo answering `replies`.
+    fn failed_write(replies: Vec<Vec<u8>>) -> String {
+        let (mut port, _log) = bus(true, replies);
+        let new = with(eeprom_image(), 4, 0x3);
+        IcsTransaction::new(&mut port)
+            .write_eeprom(sid(ID1), &Eeprom::new(new), CONFIRMED)
+            .unwrap_err()
+            .to_string()
+    }
+
+    const UNKNOWN: &str = "the servo's state is unknown: power-cycle it and read it again";
+
+    #[test]
+    fn a_failed_read_before_the_write_says_that_nothing_was_written() {
+        let text = failed_write(vec![vec![]]);
+        assert!(text.contains("reading before the write"), "{text}");
+        assert!(text.contains("nothing was written"), "{text}");
+        assert!(text.contains("Timeout"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
+    }
+
+    #[test]
+    fn a_lost_or_damaged_acknowledge_leaves_the_state_unknown() {
+        for ack in [vec![], vec![0x41, 0x01], vec![0x42, 0x00]] {
+            let text = failed_write(vec![eeprom_reply(eeprom_image()), ack]);
+            assert!(text.contains("no valid acknowledge"), "{text}");
+            assert!(text.contains("may have been written"), "{text}");
+            assert!(text.contains(UNKNOWN), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_or_different_read_back_leaves_the_state_unknown() {
+        for after in [vec![], eeprom_reply(eeprom_image())] {
+            let text = failed_write(vec![eeprom_reply(eeprom_image()), vec![0x41, 0x00], after]);
+            assert!(text.contains("read-back after the write"), "{text}");
+            assert!(text.contains(UNKNOWN), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_lost_acknowledge_of_an_id_write_leaves_the_id_unknown() {
+        for reply in [vec![], vec![0xE3], vec![0x74]] {
+            let (mut port, _log) = bus(true, vec![reply]);
+            let text = IcsTransaction::new(&mut port)
+                .write_id(sid(20))
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("ID write: no valid acknowledge"), "{text}");
+            assert!(text.contains(UNKNOWN), "{text}");
         }
     }
 }

@@ -8,5 +8,5 @@ pub mod cli;
 pub mod error;
 pub mod serial;
 
-pub use error::{CliError, Result};
+pub use error::{CliError, Result, WriteStage};
 pub use serial::{EepromWrite, IcsSerialPort, IcsTransaction};
