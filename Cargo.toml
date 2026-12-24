@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/kondo-ics", "crates/kondo-ics-rs485"]
+members = [
+    "crates/kondo-ics",
+    "crates/kondo-ics-rs485",
+    "crates/kondo-rcb",
+    "crates/kondo-rcb-serial",
+]
 
 [workspace.package]
 version = "0.1.4"
