@@ -1,7 +1,7 @@
 //! Typed access to the RAM map, registers and the servo register block (fw p.3-19).
 
 use super::command::{Command, Dest, Source};
-use super::types::{IcsNumber, Position, RamAddr, ServoTarget};
+use super::types::{IcsNumber, Position, RamAddr};
 use crate::error::{Error, Result};
 
 /// System register (fw p.3, p.5-6).
@@ -34,13 +34,13 @@ pub const SERVO_BLOCK: u16 = 20;
 /// First byte after the 36 servo blocks of the HeartToHeart4 layout.
 pub const USER_FREE: u16 = USER + 36 * SERVO_BLOCK;
 
-/// Half-open RAM ranges a raw write may touch without confirmation: A/D references,
-/// PIO and timers, and the user area after the servo blocks.
-pub const UNGUARDED: [(u16, u16); 3] = [
-    (AD_REFERENCE, AD_VALUE),
-    (PIO_DIRECTION, ICS_ASSIGNMENT),
-    (USER_FREE, RamAddr::END),
-];
+/// The half-open RAM range a raw write may touch without confirmation: PIO and
+/// timers.
+///
+/// Everything else can act on motion: the A/D references (fw p.11), and in the
+/// HeartToHeart4 layout the vector jump table with its ROM CALL targets at
+/// `0x0357..0x0457` and the counters and variables behind it (prog p.4-6).
+pub const UNGUARDED: (u16, u16) = (PIO_DIRECTION, ICS_ASSIGNMENT);
 
 fn ram(address: u16) -> Result<RamAddr> {
     RamAddr::new(address)
@@ -484,13 +484,17 @@ impl ServoReading {
             .and_then(|v| Position::new(v).ok())
     }
 
-    /// Whether the output register is one of the two FREE values of fw p.17.
+    /// Whether the output register is `0x8000`, FREE in every source.
     #[must_use]
     pub const fn output_is_free(self) -> bool {
-        matches!(
-            ServoTarget::from_word(self.output.cast_unsigned()),
-            ServoTarget::Free | ServoTarget::Hold
-        )
+        self.output == i16::MIN
+    }
+
+    /// Whether the output register is `0x7FFF`: FREE according to fw p.17, HOLD
+    /// according to Rcb4BaseLib. Do not take it for either.
+    #[must_use]
+    pub const fn output_is_7fff(self) -> bool {
+        self.output == i16::MAX
     }
 }
 

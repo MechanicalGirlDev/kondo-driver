@@ -14,6 +14,7 @@ pub mod identify;
 mod link;
 pub mod rcb3;
 pub mod rcb4;
+mod sent;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod fake;
@@ -23,3 +24,4 @@ pub use identify::{Board, identify};
 pub use kondo_rcb;
 pub use rcb3::Rcb3;
 pub use rcb4::Rcb4;
+pub use sent::{REPEATS, Sent};

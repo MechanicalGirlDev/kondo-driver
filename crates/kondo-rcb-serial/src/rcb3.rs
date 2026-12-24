@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::link::Link;
+use crate::sent::{REPEATS, Sent};
 use alloc::collections::VecDeque;
 use core::time::Duration;
 use kondo_rcb::PersistentWrite;
@@ -11,23 +12,38 @@ use kondo_rcb::rcb3::{
     Speed, TaughtPositions, VERSION_LEN,
 };
 use serialport::Parity;
+use std::time::Instant;
 
 /// Line speed (p.8).
 pub const BAUD: u32 = 115_200;
 /// Notifications kept; older ones are dropped.
 const QUEUE: usize = 32;
+/// Pause before each handshake of the send-only path.
+const RESYNC_PAUSE: Duration = Duration::from_millis(20);
+/// Wait after the handshake instead of reading its answer (p.8: up to a frame).
+const HANDSHAKE_WAIT: Duration = Duration::from_millis(25);
+/// Silence after which bytes that start like a notification are taken as a reply.
+const SETTLE: Duration = Duration::from_millis(20);
 
 /// Client for one RCB-3.
+///
+/// Every method that exchanges frames takes at most one timeout in total
+/// ([`Self::recover`]: four). The `send_*` methods read nothing.
 #[derive(Debug)]
 pub struct Rcb3 {
     link: Link,
     failed: bool,
+    /// Nothing is known about what is still on the way from the board.
+    fresh: bool,
     notifications: VecDeque<Notification>,
 }
 
 impl Rcb3 {
-    /// Open `path` with 115200 8N1. `timeout` is the longest silence accepted; the
+    /// Open `path` with 115200 8N1. `timeout` is the total time of one call; the
     /// board may take a frame (up to about 20 ms) to answer the handshake.
+    ///
+    /// Nothing is sent here. The first call that expects an answer drains the line
+    /// and probes it first.
     pub fn open(path: &str, timeout: Duration) -> Result<Self> {
         Ok(Self::with_link(Link::open(
             path,
@@ -37,19 +53,34 @@ impl Rcb3 {
         )?))
     }
 
-    /// Wrap an open port (tests).
+    /// Wrap an open port (tests), set to 115200 8N1 and treated like a new one.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn from_port(port: Box<dyn serialport::SerialPort>) -> Self {
-        Self::with_link(Link::from_port(port))
+        let link = Link::with_port(port, BAUD, Parity::None, Duration::from_secs(1))
+            .expect("the test port accepts its settings");
+        Self::with_link(link)
     }
 
     fn with_link(link: Link) -> Self {
         Self {
             link,
             failed: false,
+            fresh: true,
             notifications: VecDeque::new(),
         }
+    }
+
+    /// Skip the probe of a new client. Only for a line known to carry nothing old.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn assume_synchronized(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Change the total time of one call.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.link.set_timeout(timeout);
     }
 
     /// Whether [`Self::recover`] is needed.
@@ -82,34 +113,42 @@ impl Rcb3 {
         }
         let mut buf = [0u8; MAX_FRAME];
         let frame = command.encode(&mut buf)?;
-        let result = self.exchange(command.reply_kind(), frame);
+        let deadline = self.link.deadline();
+        if self.fresh {
+            let _ = self.sync(deadline, self.link.timeout() / 4)?;
+        }
+        let result = self.exchange(command.reply_kind(), frame, deadline);
         self.failed = result.is_err();
         result
     }
 
-    fn take_notification(&mut self, first: u8) -> Result<()> {
-        let len = notify::frame_len(first).ok_or(Error::Unexpected(first))?;
-        let mut frame = [0u8; 32];
-        frame[0] = first;
-        self.link.read_exact(&mut frame[1..len])?;
-        let n = Notification::decode(&frame[..len])?;
+    fn keep(&mut self, notification: Notification) {
         if self.notifications.len() == QUEUE {
             let _ = self.notifications.pop_front();
         }
-        self.notifications.push_back(n);
+        self.notifications.push_back(notification);
+    }
+
+    fn take_notification(&mut self, first: u8, deadline: Instant) -> Result<()> {
+        let len = notify::frame_len(first).ok_or(Error::Unexpected(first))?;
+        let mut frame = [0u8; 32];
+        frame[0] = first;
+        self.link.read_exact(&mut frame[1..len], deadline)?;
+        let n = Notification::decode(&frame[..len])?;
+        self.keep(n);
         Ok(())
     }
 
     /// Consume what the board sent on its own; other leftover bytes are discarded.
-    fn read_pending(&mut self) -> Result<()> {
+    fn read_pending(&mut self, deadline: Instant) -> Result<()> {
         for _ in 0..1024 {
             if !self.link.pending()? {
                 return Ok(());
             }
-            let first = self.link.read_byte()?;
+            let first = self.link.read_byte(deadline)?;
             if notify::frame_len(first).is_some() {
                 // A damaged one is dropped here; no request is waiting for it.
-                match self.take_notification(first) {
+                match self.take_notification(first, deadline) {
                     Ok(()) | Err(Error::Protocol(_) | Error::Timeout) => {}
                     Err(e) => return Err(e),
                 }
@@ -119,65 +158,177 @@ impl Rcb3 {
     }
 
     /// The first byte that does not start a notification.
-    fn first_reply_byte(&mut self, skip_notifications: bool) -> Result<u8> {
+    fn first_reply_byte(&mut self, deadline: Instant) -> Result<u8> {
         for _ in 0..QUEUE {
-            let b = self.link.read_byte()?;
-            if !skip_notifications || notify::frame_len(b).is_none() {
+            let b = self.link.read_byte(deadline)?;
+            if notify::frame_len(b).is_none() {
                 return Ok(b);
             }
-            self.take_notification(b)?;
+            self.take_notification(b, deadline)?;
         }
         Err(Error::Busy)
     }
 
-    fn handshake(&mut self) -> Result<()> {
-        self.link.send(&[HANDSHAKE])?;
-        match self.first_reply_byte(true)? {
+    fn fill(&mut self, got: &mut Vec<u8>, len: usize, deadline: Instant) -> Result<()> {
+        while got.len() < len {
+            if !self.link.read_more(got, self.link.timeout(), deadline)? {
+                return Err(Error::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// A data reply, whose first byte may be anything, with notifications possibly in
+    /// front of it. A notification is one only if something follows it.
+    fn data_reply(&mut self, kind: ReplyKind, deadline: Instant) -> Result<Reply> {
+        let len = kind.len();
+        let settle = SETTLE.min(self.link.timeout() / 4);
+        let mut got = Vec::new();
+        for _ in 0..=QUEUE {
+            self.fill(&mut got, 1, deadline)?;
+            let note = notify::frame_len(got[0]);
+            self.fill(&mut got, len, deadline)?;
+            let reply = Reply::decode(kind, &got[..len]);
+            if let Some(n) = note {
+                if reply.is_ok()
+                    && got.len() == len
+                    && !self.link.read_more(&mut got, settle, deadline)?
+                {
+                    return Ok(reply?);
+                }
+                self.fill(&mut got, n, deadline)?;
+                if let Ok(notification) = Notification::decode(&got[..n]) {
+                    self.keep(notification);
+                    let _ = got.drain(..n);
+                    continue;
+                }
+            }
+            // Only a notification may follow a reply.
+            let mut rest = got.split_off(len);
+            if let Some(&first) = rest.first() {
+                let n = notify::frame_len(first).ok_or(Error::Stray)?;
+                self.fill(&mut rest, n, deadline)?;
+                self.keep(Notification::decode(&rest[..n])?);
+            }
+            return Ok(reply?);
+        }
+        Err(Error::Busy)
+    }
+
+    fn handshake(&mut self, deadline: Instant) -> Result<()> {
+        self.link.send(&[HANDSHAKE], deadline)?;
+        match self.first_reply_byte(deadline)? {
             HANDSHAKE => Ok(()),
             other => Err(Error::Unexpected(other)),
         }
     }
 
-    fn exchange(&mut self, kind: Option<ReplyKind>, frame: &[u8]) -> Result<Option<Reply>> {
-        self.read_pending()?;
+    fn exchange(
+        &mut self,
+        kind: Option<ReplyKind>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<Reply>> {
+        self.read_pending(deadline)?;
         // Without the handshake answer the command is not sent.
-        self.handshake()?;
-        self.link.send(frame)?;
+        self.handshake(deadline)?;
+        self.link.send(frame, deadline)?;
         let Some(kind) = kind else {
             return Ok(None);
         };
-        let mut reply = [0u8; VERSION_LEN + 1];
-        reply[0] = self.first_reply_byte(!kind.may_start_like_notification())?;
-        self.link.read_exact(&mut reply[1..kind.len()])?;
-        Ok(Some(Reply::decode(kind, &reply[..kind.len()])?))
+        if kind == ReplyKind::Ack {
+            let byte = self.first_reply_byte(deadline)?;
+            return Ok(Some(Reply::decode(kind, &[byte])?));
+        }
+        Ok(Some(self.data_reply(kind, deadline)?))
     }
 
     /// Notifications received so far, oldest first.
     pub fn poll_notifications(&mut self) -> Result<Vec<Notification>> {
-        self.read_pending()?;
+        let deadline = self.link.deadline();
+        self.read_pending(deadline)?;
         Ok(self.notifications.drain(..).collect())
     }
 
-    /// Resynchronise after a failure: wait for silence, handshake, ask for the
-    /// version and require its 65 byte block to be the last thing received.
+    /// Drain, handshake, ask for the version and require its 65 byte block to be the
+    /// last thing received. Returns the block.
+    pub(crate) fn sync(&mut self, deadline: Instant, quiet: Duration) -> Result<[u8; VERSION_LEN]> {
+        self.failed = true;
+        self.link
+            .read_until_quiet(&mut Vec::new(), quiet, deadline)?;
+        self.link.send(&[HANDSHAKE], deadline)?;
+        let mut got = vec![self.link.read_byte(deadline)?];
+        self.link.read_until_quiet(&mut got, quiet, deadline)?;
+        if got.last() != Some(&HANDSHAKE) {
+            return Err(Error::Timeout);
+        }
+        let mut buf = [0u8; MAX_FRAME];
+        self.link
+            .send(Command::Version.encode(&mut buf)?, deadline)?;
+        let mut got = vec![self.link.read_byte(deadline)?];
+        self.link.read_until_quiet(&mut got, quiet, deadline)?;
+        let len = ReplyKind::Version.len();
+        let tail = got.len().checked_sub(len).ok_or(Error::Timeout)?;
+        let Reply::Version(version) = Reply::decode(ReplyKind::Version, &got[tail..])? else {
+            return Err(Error::Protocol(kondo_rcb::Error::Malformed(
+                "not a version",
+            )));
+        };
+        self.failed = false;
+        self.fresh = false;
+        Ok(version)
+    }
+
+    /// Resynchronise after a failure. Takes at most four timeouts.
     ///
     /// The documents do not say what a board still waiting for a command does with
     /// the handshake byte; if this fails, power cycle the board.
     pub fn recover(&mut self) -> Result<()> {
-        self.failed = true;
-        let _stale = self.link.read_until_quiet()?;
-        self.link.send(&[HANDSHAKE])?;
-        if self.link.read_until_quiet()?.last() != Some(&HANDSHAKE) {
-            return Err(Error::Timeout);
-        }
-        let mut buf = [0u8; MAX_FRAME];
-        self.link.send(Command::Version.encode(&mut buf)?)?;
-        let got = self.link.read_until_quiet()?;
-        let len = ReplyKind::Version.len();
-        let tail = got.len().checked_sub(len).ok_or(Error::Timeout)?;
-        let _ = Reply::decode(ReplyKind::Version, &got[tail..])?;
-        self.failed = false;
+        let timeout = self.link.timeout();
+        let _ = self.sync(Instant::now() + timeout * 4, timeout)?;
         Ok(())
+    }
+
+    /// Handshake and command, [`REPEATS`] times, reading nothing.
+    fn unanswered(&mut self, commands: &[Command]) -> Result<Sent> {
+        let mut frames = Vec::new();
+        for command in commands {
+            let mut buf = [0u8; MAX_FRAME];
+            frames.push(command.encode(&mut buf)?.to_vec());
+        }
+        self.failed = true;
+        let mut steps: Vec<(Duration, &[u8])> = Vec::new();
+        for _ in 0..REPEATS {
+            for frame in &frames {
+                steps.push((RESYNC_PAUSE, &[HANDSHAKE]));
+                steps.push((HANDSHAKE_WAIT, frame));
+            }
+        }
+        self.link.send_unanswered(&steps)?;
+        Ok(Sent {
+            frames: REPEATS * frames.len(),
+        })
+    }
+
+    /// Send FREE without reading anything or asking for an ACK: works while
+    /// desynchronised and with a dead reply line. A motion that is playing can
+    /// overwrite it; see [`Self::send_stop_and_free`].
+    ///
+    /// p.8 gives no timeout for an unfinished command. If the board still waits for
+    /// the rest of one, the first copy completes it with whatever it holds; the
+    /// later copies are then read from their start.
+    pub fn send_free(&mut self, ports: PortSet) -> Result<Sent> {
+        self.unanswered(&[free_frame(ports)?])
+    }
+
+    /// Command #6 without reading anything.
+    pub fn send_stop(&mut self, ports: PortSet) -> Result<Sent> {
+        self.unanswered(&[stop_frame(ports)?])
+    }
+
+    /// Stop, then FREE, without reading anything.
+    pub fn send_stop_and_free(&mut self, ports: PortSet) -> Result<Sent> {
+        self.unanswered(&[stop_frame(ports)?, free_frame(ports)?])
     }
 
     fn reply(&mut self, command: &Command) -> Result<Reply> {
@@ -261,4 +412,42 @@ impl Rcb3 {
             number,
         })
     }
+}
+
+/// Options of the send-only path: no ACK, RAM.
+const SILENT: Options = Options {
+    ack: false,
+    eeprom: false,
+    force: false,
+};
+
+fn some(ports: PortSet) -> Result<PortSet> {
+    if ports == PortSet::EMPTY {
+        return Err(Error::Protocol(kondo_rcb::Error::OutOfRange {
+            what: "number of ports",
+            value: 0,
+        }));
+    }
+    Ok(ports)
+}
+
+fn stop_frame(ports: PortSet) -> Result<Command> {
+    Ok(Command::Stop {
+        opt: SILENT,
+        ports: some(ports)?,
+    })
+}
+
+fn free_frame(ports: PortSet) -> Result<Command> {
+    let mut params = [Param::Nop; 24];
+    for port in some(ports)?.iter() {
+        params[usize::from(port.index())] = Param::Free;
+    }
+    Ok(Command::SetFrame {
+        opt: SILENT,
+        motion: MotionNumber::motion(1)?,
+        position: 0,
+        speed: Speed::new(100)?,
+        params,
+    })
 }

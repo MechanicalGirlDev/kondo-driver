@@ -99,9 +99,10 @@ impl Position {
     }
 }
 
-/// A position word that is neither a position, FREE nor HOLD.
+/// A position word that is neither a position, FREE nor `0x7FFF`.
 ///
-/// Only the decoder creates it, so that frames found in projects re-encode unchanged.
+/// Only the decoder creates it, to show what a frame holds.
+/// [`Command::encode`](super::Command::encode) refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unlisted(u16);
 
@@ -142,9 +143,12 @@ impl ServoTarget {
         }
     }
 
-    /// Classify a wire word.
-    #[must_use]
-    pub const fn from_word(word: u16) -> Self {
+    /// Classify a wire word. Not public: a number must not turn into a target.
+    ///
+    /// ```compile_fail
+    /// let target = kondo_rcb::rcb4::ServoTarget::from_word(0x8000);
+    /// ```
+    pub(crate) const fn from_word(word: u16) -> Self {
         match word {
             Self::FREE => Self::Free,
             Self::HOLD => Self::Hold,
@@ -344,5 +348,40 @@ impl<T: Copy + core::fmt::Debug> core::fmt::Debug for ServoMap<T> {
         f.debug_map()
             .entries(self.iter().map(|(n, v)| (n.value(), v)))
             .finish()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_never_collide_with_free_or_hold() {
+        assert!(Position::new(3499).is_err());
+        assert!(Position::new(3500).is_ok());
+        assert!(Position::new(11500).is_ok());
+        assert!(Position::new(11501).is_err());
+        for word in 0..=u16::MAX {
+            let target = ServoTarget::from_word(word);
+            assert_eq!(target.word(), word);
+            match target {
+                ServoTarget::Free => assert_eq!(word, 0x8000),
+                ServoTarget::Hold => assert_eq!(word, 0x7FFF),
+                ServoTarget::Position(p) => {
+                    assert!((3500..=11500).contains(&word) && p.value() == word);
+                }
+                ServoTarget::Unlisted(u) => {
+                    assert!(u.raw() == word && !(3500..=11500).contains(&word));
+                    assert!(word != 0x7FFF && word != 0x8000);
+                }
+            }
+        }
+        for neighbour in [0x7FFE, 0x8001, 0, 0xFFFF] {
+            assert!(matches!(
+                ServoTarget::from_word(neighbour),
+                ServoTarget::Unlisted(_)
+            ));
+        }
     }
 }

@@ -27,11 +27,20 @@ pub enum Error {
     /// An earlier exchange failed; a late reply may still arrive. Call `recover`.
     #[error("link desynchronised after an earlier failure; call recover")]
     Desynchronized,
+    /// More bytes arrived than the reply has.
+    #[error("more bytes than one reply")]
+    Stray,
+    /// A servo has no measured position to hold at.
+    #[error("no measured position for ICS {0}")]
+    NoPosition(u8),
+    /// The board on the port is not the one the command is for.
+    #[error("another board answered on this port")]
+    WrongBoard,
     /// Input did not become quiet.
     #[error("the line never became quiet")]
     Busy,
     /// The command needs explicit confirmation.
-    #[error("refused without explicit confirmation: {0:?}")]
+    #[error("refused without explicit confirmation: {0}")]
     NeedsConfirmation(Hazard),
 }
 

@@ -14,7 +14,7 @@ use kondo_rcb::rcb4::rom::Layout;
 use kondo_rcb::rcb4::{
     Command, FrameCount, IcsNumber, Position, ServoMap, ServoParam, ServoTarget, ram,
 };
-use kondo_rcb::{Hazard, PersistentWrite};
+use kondo_rcb::{Hazard, HoldMayFree, PersistentWrite};
 
 fn confirmation(allowed: bool, hazard: Hazard) -> Result<PersistentWrite> {
     if allowed {
@@ -28,17 +28,146 @@ fn invalid(what: &'static str) -> Error {
     Error::Protocol(kondo_rcb::Error::Malformed(what))
 }
 
-fn pairs(args: &[String]) -> Result<Vec<(IcsNumber, u16)>> {
-    args.iter()
-        .map(|a| {
-            let (n, v) = a
-                .split_once('=')
-                .ok_or_else(|| invalid("expected ICS=VALUE"))?;
-            let n = n.parse().map_err(|_| invalid("bad ICS number"))?;
-            let v = v.parse().map_err(|_| invalid("bad value"))?;
-            Ok((IcsNumber::new(n)?, v))
-        })
-        .collect()
+/// `ICS=VALUE` arguments, each servo at most once.
+fn pairs(args: &[String]) -> Result<ServoMap<u16>> {
+    let mut out = ServoMap::new();
+    for a in args {
+        let (n, v) = a
+            .split_once('=')
+            .ok_or_else(|| invalid("expected ICS=VALUE"))?;
+        let n = n.parse().map_err(|_| invalid("bad ICS number"))?;
+        let v = v.parse().map_err(|_| invalid("bad value"))?;
+        if out.insert(IcsNumber::new(n)?, v).is_some() {
+            return Err(Error::Protocol(kondo_rcb::Error::Duplicate));
+        }
+    }
+    Ok(out)
+}
+
+fn positions(args: &[String]) -> Result<ServoMap<ServoTarget>> {
+    let mut map = ServoMap::new();
+    for (n, v) in pairs(args)?.iter() {
+        let _ = map.insert(n, ServoTarget::Position(Position::new(v)?));
+    }
+    Ok(map)
+}
+
+fn params(args: &[String]) -> Result<ServoMap<u8>> {
+    let mut map = ServoMap::new();
+    for (n, v) in pairs(args)?.iter() {
+        if !(1..=127).contains(&v) {
+            return Err(invalid("stretch and speed are 1-127"));
+        }
+        let _ = map.insert(n, u8::try_from(v).map_err(|_| invalid("value"))?);
+    }
+    Ok(map)
+}
+
+fn motion(number: u8, scenario: bool) -> Result<MotionNumber> {
+    Ok(if scenario {
+        MotionNumber::scenario(number)?
+    } else {
+        MotionNumber::motion(number)?
+    })
+}
+
+/// Everything that can be refused without a port.
+fn check_arguments(cli: &Cli) -> Result<()> {
+    match &cli.command {
+        Commands::Identify => {}
+        Commands::Rcb4 { command, .. } => match command {
+            Rcb4Commands::Move { targets, frames } => {
+                let _ = (positions(targets)?, FrameCount::new(*frames)?);
+            }
+            Rcb4Commands::Stretch { values } | Rcb4Commands::Speed { values } => {
+                let _ = params(values)?;
+            }
+            Rcb4Commands::Positions { ics }
+            | Rcb4Commands::Free { ics, .. }
+            | Rcb4Commands::Hold { ics }
+            | Rcb4Commands::Send7fff { ics, .. } => {
+                let _ = servos(ics)?;
+            }
+            Rcb4Commands::Motion { number, layout } => {
+                let _ = rom_layout(*layout).motion_address(*number)?;
+            }
+            Rcb4Commands::ReadRam { address, len } => {
+                let _ = ram::read(*address, *len)?;
+            }
+            Rcb4Commands::WriteRam { address, hex: h } => {
+                let _ = ram::write(*address, &hex(h)?)?;
+            }
+            _ => {}
+        },
+        Commands::Rcb3(command) => match command {
+            Rcb3Commands::Move {
+                channel,
+                angle,
+                speed,
+            } => {
+                let _ = (
+                    Port::channel(*channel)?,
+                    Angle::new(*angle)?,
+                    Speed::new(*speed)?,
+                );
+            }
+            Rcb3Commands::Taught { channels }
+            | Rcb3Commands::Free { channels, .. }
+            | Rcb3Commands::Stop { channels, .. } => {
+                let _ = ports(channels)?;
+            }
+            Rcb3Commands::Play { number, scenario } => {
+                let _ = motion(*number, *scenario)?;
+            }
+            Rcb3Commands::SetHome { channel, angle } => {
+                let _ = (Port::channel(*channel)?, Angle::new(*angle)?);
+            }
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+const fn rom_layout(layout: RomLayout) -> Layout {
+    match layout {
+        RomLayout::V21 => Layout::Hth4V21,
+        RomLayout::V22 => Layout::Hth4V22,
+    }
+}
+
+const fn baud_rate(baud: Baud) -> BaudRate {
+    match baud {
+        Baud::B115200 => BaudRate::B115200,
+        Baud::B625000 => BaudRate::B625000,
+        Baud::B1250000 => BaudRate::B1250000,
+    }
+}
+
+/// Whether an RCB-4 command moves, frees or writes and waits for the board.
+const fn acts_rcb4(command: &Rcb4Commands) -> bool {
+    !matches!(
+        command,
+        Rcb4Commands::Version
+            | Rcb4Commands::Ping
+            | Rcb4Commands::Voltage
+            | Rcb4Commands::System
+            | Rcb4Commands::Positions { .. }
+            | Rcb4Commands::ReadRam { .. }
+            | Rcb4Commands::Free { no_reply: true, .. }
+            | Rcb4Commands::Suspend { no_reply: true }
+    )
+}
+
+const fn acts_rcb3(command: &Rcb3Commands) -> bool {
+    !matches!(
+        command,
+        Rcb3Commands::Version
+            | Rcb3Commands::Analog
+            | Rcb3Commands::Switches
+            | Rcb3Commands::Taught { .. }
+            | Rcb3Commands::Free { no_reply: true, .. }
+            | Rcb3Commands::Stop { no_reply: true, .. }
+    )
 }
 
 fn servos(ics: &[u8]) -> Result<Vec<IcsNumber>> {
@@ -71,6 +200,14 @@ fn check_flag(cli: &Cli) -> Result<()> {
             ..
         } => ram::write(*address, &hex(h)?)?.hazard(),
         Commands::Rcb3(Rcb3Commands::SetHome { .. }) => Some(Hazard::HomePosition),
+        Commands::Rcb4 {
+            command:
+                Rcb4Commands::Send7fff {
+                    accept_may_free: false,
+                    ..
+                },
+            ..
+        } => return Err(Error::NeedsConfirmation(Hazard::HoldMayFree)),
         _ => None,
     };
     match hazard {
@@ -81,6 +218,7 @@ fn check_flag(cli: &Cli) -> Result<()> {
 
 /// Run one invocation.
 pub fn run(cli: &Cli) -> Result<()> {
+    check_arguments(cli)?;
     check_flag(cli)?;
     let timeout = Duration::from_millis(cli.timeout);
     match &cli.command {
@@ -89,15 +227,17 @@ pub fn run(cli: &Cli) -> Result<()> {
             Board::Rcb3(v) => println!("RCB-3: {}", String::from_utf8_lossy(&v)),
         },
         Commands::Rcb4 { baud, command } => {
-            let baud = match baud {
-                Baud::B115200 => BaudRate::B115200,
-                Baud::B625000 => BaudRate::B625000,
-                Baud::B1250000 => BaudRate::B1250000,
-            };
-            let mut board = Rcb4::open(&cli.port, baud, timeout)?;
+            let mut board = Rcb4::open(&cli.port, baud_rate(*baud), timeout)?;
+            if acts_rcb4(command) {
+                // Read only, and without the RCB-3 handshake byte.
+                let _ = board.version()?;
+            }
             rcb4(&mut board, command, cli.allow_persistent_write)?;
         }
         Commands::Rcb3(command) => {
+            if acts_rcb3(command) && !matches!(identify(&cli.port, timeout)?, Board::Rcb3(_)) {
+                return Err(Error::WrongBoard);
+            }
             let mut board = Rcb3::open(&cli.port, timeout)?;
             rcb3(&mut board, command, cli.allow_persistent_write)?;
         }
@@ -142,19 +282,36 @@ fn rcb4(board: &mut Rcb4, command: &Rcb4Commands, allowed: bool) -> Result<()> {
             }
         }
         Rcb4Commands::Move { targets, frames } => {
-            let mut map = ServoMap::new();
-            for (n, v) in pairs(targets)? {
-                let _ = map.insert(n, ServoTarget::Position(Position::new(v)?));
-            }
-            board.set_servos(FrameCount::new(*frames)?, &map)?;
+            board.set_servos(FrameCount::new(*frames)?, &positions(targets)?)?;
             println!("ACK");
         }
-        Rcb4Commands::Free { ics } => {
+        Rcb4Commands::Free {
+            ics,
+            no_reply: false,
+            ..
+        } => {
             board.free(&servos(ics)?)?;
             println!("ACK");
         }
+        Rcb4Commands::Free { ics, stop_rom, .. } => {
+            let ics = servos(ics)?;
+            let sent = if *stop_rom {
+                board.send_stop_and_free(&ics)?
+            } else {
+                board.send_free(&ics)?
+            };
+            println!("sent {} frames, not acknowledged", sent.frames);
+        }
         Rcb4Commands::Hold { ics } => {
-            board.hold(&servos(ics)?)?;
+            for (n, p) in board.hold_measured(&servos(ics)?)?.iter() {
+                println!("ICS {}: holding {}", n.value(), p.value());
+            }
+        }
+        Rcb4Commands::Send7fff { ics, .. } => {
+            board.send_7fff(
+                &servos(ics)?,
+                HoldMayFree::i_accept_that_0x7fff_may_free_the_servo(),
+            )?;
             println!("ACK");
         }
         Rcb4Commands::Stretch { values } | Rcb4Commands::Speed { values } => {
@@ -163,16 +320,16 @@ fn rcb4(board: &mut Rcb4, command: &Rcb4Commands, allowed: bool) -> Result<()> {
             } else {
                 ServoParam::Speed
             };
-            let mut map = ServoMap::new();
-            for (n, v) in pairs(values)? {
-                let v = u8::try_from(v).map_err(|_| invalid("value out of range"))?;
-                let _ = map.insert(n, v);
-            }
+            let map = params(values)?;
             let token = confirmation(allowed, Hazard::ServoSettings)?;
             board.set_servo_param(param, &map, token)?;
             println!("ACK");
         }
-        Rcb4Commands::Suspend => {
+        Rcb4Commands::Suspend { no_reply: true } => {
+            let sent = board.send_stop_rom_program()?;
+            println!("sent {} frames, not acknowledged", sent.frames);
+        }
+        Rcb4Commands::Suspend { .. } => {
             board.suspend_rom_program()?;
             println!("ACK");
         }
@@ -181,11 +338,7 @@ fn rcb4(board: &mut Rcb4, command: &Rcb4Commands, allowed: bool) -> Result<()> {
             println!("ACK");
         }
         Rcb4Commands::Motion { number, layout } => {
-            let layout = match layout {
-                RomLayout::V21 => Layout::Hth4V21,
-                RomLayout::V22 => Layout::Hth4V22,
-            };
-            board.play_motion(layout, *number)?;
+            board.play_motion(rom_layout(*layout), *number)?;
             println!("ACK");
         }
         Rcb4Commands::ReadRam { address, len } => {
@@ -235,16 +388,30 @@ fn rcb3(board: &mut Rcb3, command: &Rcb3Commands, allowed: bool) -> Result<()> {
             board.move_port(Port::channel(*channel)?, Speed::new(*speed)?, param)?;
             println!("ACK");
         }
-        Rcb3Commands::Free { channels } => {
+        Rcb3Commands::Free {
+            channels,
+            no_reply: true,
+        } => {
+            let sent = board.send_free(ports(channels)?)?;
+            println!("sent {} frames, not acknowledged", sent.frames);
+        }
+        Rcb3Commands::Stop {
+            channels,
+            no_reply: true,
+        } => {
+            let sent = board.send_stop(ports(channels)?)?;
+            println!("sent {} frames, not acknowledged", sent.frames);
+        }
+        Rcb3Commands::Free { channels, .. } => {
             board.free(ports(channels)?, Speed::new(100)?)?;
             println!("ACK");
         }
-        Rcb3Commands::Stop { channels } => {
+        Rcb3Commands::Stop { channels, .. } => {
             board.stop(ports(channels)?)?;
             println!("ACK");
         }
-        Rcb3Commands::Play { number } => {
-            board.play(MotionNumber::new(*number)?)?;
+        Rcb3Commands::Play { number, scenario } => {
+            board.play(motion(*number, *scenario)?)?;
             println!("ACK");
         }
         Rcb3Commands::SetHome { channel, angle } => {

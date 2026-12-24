@@ -366,10 +366,10 @@ fn single_servo() {
         Command::SingleServo {
             ics: ics(5),
             update: UpdateFlag::Set,
-            frames: frames(255),
+            frames: frames(1),
             target: ServoTarget::Hold,
         },
-        &[0x07, 0x0F, 0x05, 0xFF, 0xFF, 0x7F, 0x98],
+        &[0x07, 0x0F, 0x05, 0x01, 0xFF, 0x7F, 0x9A],
     );
 }
 
@@ -398,7 +398,7 @@ fn const_frame_servo() {
 #[test]
 fn individual_frame_servo() {
     let mut targets = ServoMap::new();
-    let _ = targets.insert(ics(34), (frames(200), ServoTarget::Free));
+    let _ = targets.insert(ics(34), (frames(1), ServoTarget::Free));
     let _ = targets.insert(ics(1), (frames(10), pos(7500)));
     golden(
         Command::IndividualFrameServo {
@@ -406,7 +406,7 @@ fn individual_frame_servo() {
             targets,
         },
         &[
-            0x0E, 0x11, 0x02, 0x00, 0x00, 0x00, 0x04, 0x0A, 0x4C, 0x1D, 0xC8, 0x00, 0x80, 0xE0,
+            0x0E, 0x11, 0x02, 0x00, 0x00, 0x00, 0x04, 0x0A, 0x4C, 0x1D, 0x01, 0x00, 0x80, 0x19,
         ],
     );
 }

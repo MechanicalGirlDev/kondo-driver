@@ -6,7 +6,7 @@
 
 use super::ACK;
 use super::command::{PdsServo, RedServo, SerialServo, Switches};
-use super::param::Mix;
+use super::param::{Mix, Param};
 use super::types::{Angle, Port, PortSet};
 use crate::error::{Error, Result};
 
@@ -93,25 +93,6 @@ impl ReplyKind {
             Self::PortName => 33,
         }
     }
-
-    /// Whether the first byte of this reply can be 0xFD or above, which would make it
-    /// look like the start of a notification (p.15-17).
-    #[must_use]
-    pub const fn may_start_like_notification(self) -> bool {
-        matches!(
-            self,
-            Self::MotionTag
-                | Self::Version
-                | Self::Mixing
-                | Self::PortName
-                | Self::Stretch
-                | Self::Speed
-                | Self::ExtAnalogReference
-                | Self::RedServo
-                | Self::SerialServo
-                | Self::PdsServo
-        )
-    }
 }
 
 /// Motion data tag (p.18).
@@ -184,7 +165,7 @@ pub enum Reply {
     Frame {
         /// Speed byte.
         speed: u8,
-        /// CH1..CH24; see [`super::Param::from_word`].
+        /// CH1..CH24; see [`Reply::param`].
         params: [u16; 24],
     },
     /// Home parameter words.
@@ -245,6 +226,22 @@ pub enum Reply {
     PortName([u8; 32]),
     /// Stretch or speed per port; `None` where the board reports failure (0xFF).
     ServoValues([Option<u8>; 24]),
+}
+
+impl Reply {
+    /// What the word of `port` means in a motion frame, home or default position
+    /// reply. `None` for every other reply.
+    #[must_use]
+    pub fn param(&self, port: Port) -> Option<Param> {
+        match self {
+            Self::Frame { params: words, .. }
+            | Self::Home(words)
+            | Self::DefaultPosition(words) => {
+                Some(Param::from_word(words[usize::from(port.index())]))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn word(b: &[u8], at: usize) -> u16 {

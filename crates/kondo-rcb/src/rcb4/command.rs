@@ -450,7 +450,41 @@ impl Command {
     }
 
     /// Encode into `buf` and return the frame.
+    ///
+    /// A movement with an unlisted word, or FREE or `0x7FFF` with a frame count other
+    /// than 1, is an error: it decodes, but is never produced.
     pub fn encode<'a>(&self, buf: &'a mut [u8; MAX_FRAME]) -> Result<&'a [u8]> {
+        self.check_targets()?;
+        self.encode_any(buf)
+    }
+
+    fn check_targets(&self) -> Result<()> {
+        let check = |frames: FrameCount, target: ServoTarget| match target {
+            ServoTarget::Unlisted(u) => Err(Error::OutOfRange {
+                what: "servo target word",
+                value: i64::from(u.raw()),
+            }),
+            ServoTarget::Free | ServoTarget::Hold if frames != FrameCount::ONE => {
+                Err(Error::OutOfRange {
+                    what: "frame count for FREE or 0x7FFF",
+                    value: i64::from(frames.value()),
+                })
+            }
+            _ => Ok(()),
+        };
+        match self {
+            Self::SingleServo { frames, target, .. } => check(*frames, *target),
+            Self::ConstFrameServo {
+                frames, targets, ..
+            } => targets.iter().try_for_each(|(_, t)| check(*frames, t)),
+            Self::IndividualFrameServo { targets, .. } => {
+                targets.iter().try_for_each(|(_, (f, t))| check(f, t))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn encode_any<'a>(&self, buf: &'a mut [u8; MAX_FRAME]) -> Result<&'a [u8]> {
         let mut w = Writer { buf, len: 0 };
         w.put(&[0, self.code()])?;
         match self {
@@ -600,7 +634,7 @@ impl Command {
         let command = decode_body(frame[1], &frame[2..n - 1])?;
         // Every reserved byte and bit must be what the encoder writes.
         let mut buf = [0u8; MAX_FRAME];
-        if command.encode(&mut buf)? != frame {
+        if command.encode_any(&mut buf)? != frame {
             return Err(Error::Malformed("reserved bytes or length"));
         }
         Ok(command)
@@ -656,6 +690,20 @@ impl Command {
             } => write_hazard((*dst).into(), *len),
             Self::IcsExchangeForbidden { .. } => Some(Hazard::Forbidden),
             Self::SetServoParam { .. } => Some(Hazard::ServoSettings),
+            Self::SingleServo {
+                target: ServoTarget::Hold,
+                ..
+            } => Some(Hazard::HoldMayFree),
+            Self::ConstFrameServo { targets, .. }
+                if targets.iter().any(|(_, t)| t == ServoTarget::Hold) =>
+            {
+                Some(Hazard::HoldMayFree)
+            }
+            Self::IndividualFrameServo { targets, .. }
+                if targets.iter().any(|(_, (_, t))| t == ServoTarget::Hold) =>
+            {
+                Some(Hazard::HoldMayFree)
+            }
             _ => None,
         }
     }
@@ -689,7 +737,8 @@ fn write_hazard(dst: Dest, len: u8) -> Option<Hazard> {
         }
         Dest::Ram(addr) => {
             let (start, end) = (addr.value(), addr.value() + u16::from(len));
-            let free = ram::UNGUARDED.iter().any(|&(a, b)| start >= a && end <= b);
+            let (a, b) = ram::UNGUARDED;
+            let free = start >= a && end <= b;
             (!free).then_some(Hazard::SystemState)
         }
     }

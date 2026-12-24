@@ -20,7 +20,33 @@ pub enum Step {
     /// These bytes arrive only after the next write: a late reply. They survive a
     /// clear of the input buffer.
     Late(Vec<u8>),
+    /// Nothing arrives for this long; a read with a shorter timeout times out.
+    Delay(Duration),
+    /// These bytes arrive again and again, one copy per period, for ever.
+    Chatter(Duration, Vec<u8>),
 }
+
+/// Line settings applied to the port, and the largest write it accepts at once.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// Last baud rate set.
+    pub baud: Option<u32>,
+    /// Last parity set.
+    pub parity: Option<Parity>,
+    /// Last data bits set.
+    pub data_bits: Option<DataBits>,
+    /// Last stop bits set.
+    pub stop_bits: Option<StopBits>,
+    /// Last flow control set.
+    pub flow: Option<FlowControl>,
+    /// 0: a write takes everything.
+    pub max_write: usize,
+    /// Every write fails.
+    pub broken: bool,
+}
+
+/// Shared view of [`Settings`].
+pub type SettingsHandle = Arc<Mutex<Settings>>;
 
 /// Everything written, one entry per `write` call.
 pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -32,6 +58,8 @@ pub struct FakePort {
     late: Vec<Step>,
     script: VecDeque<Vec<Step>>,
     log: Log,
+    settings: SettingsHandle,
+    timeout: Duration,
 }
 
 impl FakePort {
@@ -44,8 +72,20 @@ impl FakePort {
             late: Vec::new(),
             script: script.into(),
             log: Arc::clone(&log),
+            settings: Arc::default(),
+            timeout: Duration::from_secs(1),
         };
         (port, log)
+    }
+
+    /// The settings the client applies, and the write limits of the port.
+    #[must_use]
+    pub fn settings(&self) -> SettingsHandle {
+        Arc::clone(&self.settings)
+    }
+
+    fn lock_settings(&self) -> std::sync::MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bytes already in the input buffer.
@@ -66,12 +106,33 @@ fn idle() -> io::Error {
 
 impl Read for FakePort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = self.timeout;
         let mut rx = self.queue();
         match rx.pop_front() {
             Some(Step::Data(mut data)) => {
                 let n = buf.len().min(data.len());
                 buf[..n].copy_from_slice(&data[..n]);
                 let rest = data.split_off(n);
+                if !rest.is_empty() {
+                    rx.push_front(Step::Data(rest));
+                }
+                Ok(n)
+            }
+            Some(Step::Delay(wait)) => {
+                std::thread::sleep(wait.min(timeout));
+                if wait > timeout {
+                    rx.push_front(Step::Delay(wait - timeout));
+                    return Err(idle());
+                }
+                drop(rx);
+                self.read(buf)
+            }
+            Some(Step::Chatter(period, data)) => {
+                std::thread::sleep(period);
+                let n = buf.len().min(data.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                let rest = data[n..].to_vec();
+                rx.push_front(Step::Chatter(period, data));
                 if !rest.is_empty() {
                     rx.push_front(Step::Data(rest));
                 }
@@ -84,10 +145,22 @@ impl Read for FakePort {
 
 impl Write for FakePort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let (max, broken) = {
+            let settings = self.lock_settings();
+            (settings.max_write, settings.broken)
+        };
+        if broken {
+            return Err(idle());
+        }
+        let taken = if max == 0 {
+            buf.len()
+        } else {
+            buf.len().min(max)
+        };
         self.log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(buf.to_vec());
+            .push(buf[..taken].to_vec());
         let mut late = core::mem::take(&mut self.late);
         for step in self.script.pop_front().unwrap_or_default() {
             match step {
@@ -96,7 +169,7 @@ impl Write for FakePort {
             }
         }
         self.queue().extend(late);
-        Ok(buf.len())
+        Ok(taken)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -124,24 +197,30 @@ impl SerialPort for FakePort {
         Ok(StopBits::One)
     }
     fn timeout(&self) -> Duration {
-        Duration::from_millis(1)
+        self.timeout
     }
-    fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+    fn set_baud_rate(&mut self, baud: u32) -> serialport::Result<()> {
+        self.lock_settings().baud = Some(baud);
         Ok(())
     }
-    fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> {
+    fn set_data_bits(&mut self, bits: DataBits) -> serialport::Result<()> {
+        self.lock_settings().data_bits = Some(bits);
         Ok(())
     }
-    fn set_flow_control(&mut self, _: FlowControl) -> serialport::Result<()> {
+    fn set_flow_control(&mut self, flow: FlowControl) -> serialport::Result<()> {
+        self.lock_settings().flow = Some(flow);
         Ok(())
     }
-    fn set_parity(&mut self, _: Parity) -> serialport::Result<()> {
+    fn set_parity(&mut self, parity: Parity) -> serialport::Result<()> {
+        self.lock_settings().parity = Some(parity);
         Ok(())
     }
-    fn set_stop_bits(&mut self, _: StopBits) -> serialport::Result<()> {
+    fn set_stop_bits(&mut self, bits: StopBits) -> serialport::Result<()> {
+        self.lock_settings().stop_bits = Some(bits);
         Ok(())
     }
-    fn set_timeout(&mut self, _: Duration) -> serialport::Result<()> {
+    fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+        self.timeout = timeout;
         Ok(())
     }
     fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> {

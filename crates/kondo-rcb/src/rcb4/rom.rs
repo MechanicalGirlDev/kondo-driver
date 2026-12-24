@@ -1,8 +1,8 @@
 //! HeartToHeart4 ROM layout and the motion call sequence (prog p.7-28).
 
-use super::command::{Command, Condition};
+use super::command::{Command, Condition, LogicOp, Operand, Source};
 use super::ram::{self, SystemRegister};
-use super::types::RomAddr;
+use super::types::{Bytes, RamAddr, RomAddr};
 use crate::error::{Error, Result};
 
 /// HeartToHeart4 version family that wrote the ROM.
@@ -91,6 +91,20 @@ impl Layout {
 /// Write the suspended system register.
 pub fn suspend(system: SystemRegister) -> Result<Command> {
     ram::write(ram::SYSTEM, &system.suspended().0.to_le_bytes())
+}
+
+/// Switch the ROM program and the jump vector off without reading the system
+/// register first: `AND` of its low byte with a mask (cmd p.4), which leaves ICS
+/// output, frame period and baud rates as they are. For a link that no longer
+/// answers.
+pub fn stop_rom_program() -> Result<Command> {
+    let mask = !(SystemRegister::ROM_PROGRAM | SystemRegister::VECTOR_JUMP);
+    Ok(Command::Logic {
+        op: LogicOp::And,
+        flags_only: false,
+        dst: Operand::Ram(RamAddr::new(ram::SYSTEM)?),
+        src: Source::Literal(Bytes::new(&[mask.to_le_bytes()[0]])?),
+    })
 }
 
 /// Write the resumed system register.

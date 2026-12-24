@@ -154,7 +154,8 @@ fn clamp_free(value: u8, max: u8, what: &'static str) -> Result<u16> {
 }
 
 impl Param {
-    /// The wire word; errors for out-of-range indices, never adjusts them.
+    /// The wire word; errors for out-of-range indices, never adjusts them, and for
+    /// [`Param::Undefined`].
     pub fn to_word(self) -> Result<u16> {
         let block = |base: u16, i: u16, low: u8| base + 256 * i + u16::from(low);
         let ad = |a: Analog| u16::from(a.index());
@@ -199,13 +200,22 @@ impl Param {
             Self::AnalogPlaybackSwitches(bits) => block(65271, 0, bits),
             Self::Cycle(n) => 65527 + clamp_free(n, 7, "cycle")?,
             Self::End => 65535,
-            Self::Undefined(u) => u.raw(),
+            Self::Undefined(u) => {
+                return Err(Error::OutOfRange {
+                    what: "undefined parameter word",
+                    value: i64::from(u.raw()),
+                });
+            }
         })
     }
 
-    /// Classify a wire word; every word has exactly one meaning.
-    #[must_use]
-    pub fn from_word(w: u16) -> Self {
+    /// Classify a wire word; every word has exactly one meaning. Not public: a
+    /// number must not turn into a command. Replies give [`super::Reply::param`].
+    ///
+    /// ```compile_fail
+    /// let param = kondo_rcb::rcb3::Param::from_word(32770);
+    /// ```
+    pub(crate) fn from_word(w: u16) -> Self {
         let low = |base: u16| ((w - base) % 256) as u8;
         let index = |base: u16| (w - base) / 256;
         match w {
@@ -246,6 +256,31 @@ impl Param {
             65527..=65534 => Self::Cycle((w - 65527) as u8),
             65535 => Self::End,
             33799..=35845 | 57349..=64495 => Self::Undefined(Undefined(w)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_parameter_word_has_one_meaning() {
+        for word in 0..=u16::MAX {
+            let param = Param::from_word(word);
+            if let Param::Undefined(u) = param {
+                assert_eq!(u.raw(), word);
+                assert!((33799..=35845).contains(&word) || (57349..=64495).contains(&word));
+                assert!(param.to_word().is_err());
+            } else {
+                assert_eq!(param.to_word(), Ok(word), "{param:?}");
+            }
+            assert_eq!(
+                matches!(param, Param::Angle(_)),
+                (1..=32767).contains(&word)
+            );
+            assert_eq!(param == Param::Free, word == 32770);
         }
     }
 }

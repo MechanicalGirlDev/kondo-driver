@@ -11,8 +11,8 @@ pub struct Cli {
     #[arg(short, long, default_value = "/dev/ttyUSB0")]
     pub port: String,
 
-    /// Longest silence accepted (milliseconds)
-    #[arg(short, long, default_value_t = 100)]
+    /// Total time of one exchange with the board (milliseconds, at least 1)
+    #[arg(short, long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
 
     /// Allow writing ROM/EEPROM, home positions, servo settings or board system state
@@ -100,12 +100,28 @@ pub enum Rcb4Commands {
         /// ICS numbers (0-35)
         #[arg(required = true)]
         ics: Vec<u8>,
+        /// Send without identifying the board or reading any reply
+        #[arg(long)]
+        no_reply: bool,
+        /// With --no-reply: stop the ROM program first
+        #[arg(long, requires = "no_reply")]
+        stop_rom: bool,
     },
-    /// Ask to hold
+    /// Hold each servo at its measured position
     Hold {
         /// ICS numbers (0-35)
         #[arg(required = true)]
         ics: Vec<u8>,
+    },
+    /// Send the word 0x7FFF, which one source calls HOLD and another FREE
+    #[command(name = "send-7fff")]
+    Send7fff {
+        /// ICS numbers (0-35)
+        #[arg(required = true)]
+        ics: Vec<u8>,
+        /// Accept that the servos may go limp
+        #[arg(long)]
+        accept_may_free: bool,
     },
     /// Set stretch (needs --allow-persistent-write), as ICS=VALUE
     Stretch {
@@ -120,12 +136,16 @@ pub enum Rcb4Commands {
         values: Vec<String>,
     },
     /// Stop the ROM program
-    Suspend,
+    Suspend {
+        /// Send without identifying the board or reading any reply
+        #[arg(long)]
+        no_reply: bool,
+    },
     /// Run the ROM program again
     Resume,
     /// Play a HeartToHeart4 motion
     Motion {
-        /// Motion number, from 1
+        /// Motion number, counted from 1
         number: u8,
         /// ROM layout
         #[arg(long, value_enum)]
@@ -133,14 +153,16 @@ pub enum Rcb4Commands {
     },
     /// Read RAM
     ReadRam {
-        /// Address
+        /// Address, decimal or 0x hex
+        #[arg(value_parser = address)]
         address: u16,
         /// Bytes (1-128)
         len: u8,
     },
     /// Write RAM (system area needs --allow-persistent-write)
     WriteRam {
-        /// Address
+        /// Address, decimal or 0x hex
+        #[arg(value_parser = address)]
         address: u16,
         /// Bytes in hex, e.g. 0a1b
         hex: String,
@@ -177,17 +199,26 @@ pub enum Rcb3Commands {
         /// Channels (1-24)
         #[arg(required = true)]
         channels: Vec<u8>,
+        /// Send without identifying the board or reading any reply
+        #[arg(long)]
+        no_reply: bool,
     },
     /// Stop moving channels
     Stop {
         /// Channels (1-24)
         #[arg(required = true)]
         channels: Vec<u8>,
+        /// Send without identifying the board or reading any reply
+        #[arg(long)]
+        no_reply: bool,
     },
-    /// Play a motion or scenario
+    /// Play a motion, or with --scenario a scenario
     Play {
-        /// 0-79 motions M1-M80, 80-84 scenarios S1-S5
+        /// Counted from 1, like RCB-4 motions: 1-80 are M1-M80; scenarios 1-5
         number: u8,
+        /// NUMBER is a scenario S1-S5
+        #[arg(long)]
+        scenario: bool,
     },
     /// Set a home position (needs --allow-persistent-write)
     SetHome {
@@ -196,4 +227,11 @@ pub enum Rcb3Commands {
         /// Parameter (1-32767)
         angle: u16,
     },
+}
+
+fn address(text: &str) -> Result<u16, core::num::ParseIntError> {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u16::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
 }

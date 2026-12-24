@@ -19,7 +19,7 @@ pub mod rcb3;
 pub mod rcb4;
 
 pub use error::{Error, Result};
-pub use hazard::{Hazard, PersistentWrite};
+pub use hazard::{Hazard, HoldMayFree, PersistentWrite};
 
 /// Low byte of the sum of `bytes`; the checksum of both boards.
 #[must_use]

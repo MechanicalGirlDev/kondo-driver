@@ -38,35 +38,6 @@ fn ics_numbers_0_and_35() {
 }
 
 #[test]
-fn positions_never_collide_with_free_or_hold() {
-    assert!(Position::new(3499).is_err());
-    assert!(Position::new(3500).is_ok());
-    assert!(Position::new(11500).is_ok());
-    assert!(Position::new(11501).is_err());
-    for word in 0..=u16::MAX {
-        let target = ServoTarget::from_word(word);
-        assert_eq!(target.word(), word);
-        match target {
-            ServoTarget::Free => assert_eq!(word, 0x8000),
-            ServoTarget::Hold => assert_eq!(word, 0x7FFF),
-            ServoTarget::Position(p) => {
-                assert!((3500..=11500).contains(&word) && p.value() == word);
-            }
-            ServoTarget::Unlisted(u) => {
-                assert!(u.raw() == word && !(3500..=11500).contains(&word));
-                assert!(word != 0x7FFF && word != 0x8000);
-            }
-        }
-    }
-    for neighbour in [0x7FFE, 0x8001, 0, 0xFFFF] {
-        assert!(matches!(
-            ServoTarget::from_word(neighbour),
-            ServoTarget::Unlisted(_)
-        ));
-    }
-}
-
-#[test]
 fn frame_counts() {
     assert!(FrameCount::new(0).is_err());
     assert_eq!(FrameCount::new(255).unwrap().value(), 255);
@@ -152,20 +123,25 @@ fn address_and_length_limits() {
 #[test]
 fn hazards_of_rcb4_writes() {
     let hazard = |address, data: &[u8]| write(address, data).unwrap().hazard();
-    // Guarded: system register, program counter, assignment table, servo blocks.
-    for address in [0x0000, 0x0001, 0x0002, 0x0044, 0x008C, 0x0090, 0x035F] {
+    // Guarded: system register, program counter, A/D references and values,
+    // assignment table, servo blocks, jump table, variables.
+    for address in [
+        0x0000, 0x0001, 0x0002, 0x000C, 0x0021, 0x0037, 0x0044, 0x008C, 0x0090, 0x035F, 0x0360,
+        0x048F,
+    ] {
         assert_eq!(
             hazard(address, &[0]),
             Some(Hazard::SystemState),
             "{address:#X}"
         );
     }
-    for address in [0x000C, 0x0021, 0x0038, 0x003A, 0x0043, 0x0360, 0x048F] {
+    for address in [0x0038, 0x003A, 0x003C, 0x0043] {
         assert_eq!(hazard(address, &[0]), None, "{address:#X}");
     }
     // A range that runs into guarded RAM is guarded.
     assert!(hazard(0x0043, &[0, 0]).is_some());
-    assert!(hazard(0x0021, &[0, 0]).is_some());
+    assert!(hazard(0x0037, &[0, 0]).is_some());
+    assert!(hazard(0x0042, &[0, 0]).is_none());
     let to = |dst| Command::Mov {
         dst,
         src: Source::Literal(Bytes::new(&[0]).unwrap()),
@@ -174,6 +150,19 @@ fn hazards_of_rcb4_writes() {
         to(Dest::Rom(RomAddr::new(0).unwrap())).hazard(),
         Some(Hazard::Storage)
     );
+    // Trim is bytes 2 and 3: a write that ends on byte 2 touches it.
+    let span = |offset, len: usize| {
+        Command::Mov {
+            dst: Dest::Ics {
+                ics: ics(0),
+                offset,
+            },
+            src: Source::Literal(Bytes::new(&vec![0; len]).unwrap()),
+        }
+        .hazard()
+    };
+    assert_eq!(span(0, 2), Some(Hazard::SystemState));
+    assert_eq!(span(0, 3), Some(Hazard::HomePosition));
     let trim = |offset| {
         to(Dest::Ics {
             ics: ics(0),
@@ -371,29 +360,6 @@ fn rcb3_ports_1_and_24_and_bit_order() {
     assert_eq!(PortSet::ALL.to_bytes(), [0xFF; 3]);
 }
 
-#[test]
-fn rcb3_every_parameter_word_has_one_meaning() {
-    for word in 0..=u16::MAX {
-        let param = Param::from_word(word);
-        assert_eq!(param.to_word(), Ok(word), "{param:?}");
-        assert_eq!(
-            matches!(param, Param::Angle(_)),
-            (1..=32767).contains(&word)
-        );
-        assert_eq!(param == Param::Free, word == 32770);
-    }
-    assert!(rcb3::Angle::new(0).is_err());
-    assert!(rcb3::Angle::new(32768).is_err());
-    assert!(rcb3::Angle::from_offset(16384).is_err());
-    assert_eq!(rcb3::Angle::from_offset(16383).unwrap().raw(), 32767);
-    assert_eq!(rcb3::Angle::from_offset(-16383).unwrap().raw(), 1);
-    assert!(Param::ServoSpeed(128).to_word().is_err());
-    assert!(Param::Cycle(8).to_word().is_err());
-    assert!(Param::SetCompare(-1024).to_word().is_err());
-    assert!(Param::SetCompare(16384).to_word().is_err());
-    assert!(Param::ReceiverJump(4, 0).to_word().is_err());
-}
-
 // Values printed in the reference: p.10-11 range ends and the p.12 example.
 #[test]
 fn rcb3_parameter_values_of_p10_to_p12() {
@@ -445,9 +411,6 @@ fn rcb3_parameter_values_of_p10_to_p12() {
     ];
     for (word, param) in cases {
         assert_eq!(param.to_word(), Ok(word), "{param:?}");
-    }
-    for word in [33799, 35845, 57349, 64495] {
-        assert!(matches!(Param::from_word(word), Param::Undefined(_)));
     }
 }
 

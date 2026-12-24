@@ -2,11 +2,11 @@
 #![cfg(feature = "testing")]
 #![allow(clippy::unwrap_used, missing_docs)]
 
-use kondo_rcb::PersistentWrite;
 use kondo_rcb::rcb3::notify::Notification;
 use kondo_rcb::rcb3::{Command as C3, Options, Param, Port, PortSet, Reply, Speed, TaughtPosition};
 use kondo_rcb::rcb4::rom::Layout;
 use kondo_rcb::rcb4::{Command, IcsNumber, RomAddr, ServoMap, ServoParam};
+use kondo_rcb::{HoldMayFree, PersistentWrite};
 use kondo_rcb_serial::fake::{FakePort, Log, Step};
 use kondo_rcb_serial::{Error, Rcb3, Rcb4};
 
@@ -28,12 +28,16 @@ fn ack(command: u8) -> Step {
 
 fn rcb4(script: Vec<Vec<Step>>) -> (Rcb4, Log) {
     let (port, log) = FakePort::new(script);
-    (Rcb4::from_port(Box::new(port)), log)
+    let mut board = Rcb4::from_port(Box::new(port));
+    board.assume_synchronized();
+    (board, log)
 }
 
 fn rcb3(script: Vec<Vec<Step>>) -> (Rcb3, Log) {
     let (port, log) = FakePort::new(script);
-    (Rcb3::from_port(Box::new(port)), log)
+    let mut board = Rcb3::from_port(Box::new(port));
+    board.assume_synchronized();
+    (board, log)
 }
 
 fn written(log: &Log) -> Vec<Vec<u8>> {
@@ -111,11 +115,14 @@ fn rcb4_failed_recover_stays_latched() {
 }
 
 #[test]
-fn rcb4_stale_input_is_cleared_before_a_request() {
-    let (mut port, _) = FakePort::new(vec![vec![ack(0xFE)]]);
+fn rcb4_stale_input_is_drained_and_probed_before_a_request() {
+    let (mut port, log) =
+        FakePort::new(vec![vec![data(&frame(0xFD, &[0x41; 32]))], vec![ack(0xFE)]]);
     port.preload(&frame(0xFE, &[0x15]));
     let mut board = Rcb4::from_port(Box::new(port));
+    board.assume_synchronized();
     board.ping().unwrap();
+    assert_eq!(written(&log)[0], vec![0x03, 0xFD, 0x00]);
 }
 
 #[test]
@@ -187,7 +194,12 @@ fn rcb4_hazards_are_refused_before_anything_is_written() {
 fn rcb4_free_and_hold_are_one_frame_each() {
     let (mut board, log) = rcb4(vec![vec![ack(0x10)], vec![ack(0x10)]]);
     board.free(&[ics(0), ics(2)]).unwrap();
-    board.hold(&[ics(0)]).unwrap();
+    board
+        .send_7fff(
+            &[ics(0)],
+            HoldMayFree::i_accept_that_0x7fff_may_free_the_servo(),
+        )
+        .unwrap();
     assert_eq!(
         written(&log),
         vec![
@@ -316,6 +328,7 @@ fn rcb3_notifications_between_replies_are_kept() {
     let mut port = port;
     port.preload(&note);
     let mut board = Rcb3::from_port(Box::new(port));
+    board.assume_synchronized();
     board.stop(PortSet::ALL).unwrap();
     let got = board.poll_notifications().unwrap();
     assert_eq!(got.len(), 3);

@@ -13,6 +13,13 @@ fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+fn targets_of(command: &Command) -> Vec<ServoTarget> {
+    match command {
+        Command::ConstFrameServo { targets, .. } => targets.iter().map(|(_, t)| t).collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[test]
 fn project_frames_decode_and_re_encode_identically() {
     let mut count = 0;
@@ -22,8 +29,22 @@ fn project_frames_decode_and_re_encode_identically() {
         }
         let frame = bytes(line);
         let command = Command::decode(&frame).unwrap_or_else(|e| panic!("{e}: {line}"));
-        let mut buf = [0u8; MAX_FRAME];
-        assert_eq!(command.encode(&mut buf).unwrap(), frame, "{line}");
+        let targets = targets_of(&command);
+        if targets
+            .iter()
+            .any(|t| matches!(t, ServoTarget::Unlisted(_)))
+        {
+            // Read but never sent. The words are the last 2 n bytes before the sum.
+            let words = &frame[frame.len() - 1 - 2 * targets.len()..frame.len() - 1];
+            let decoded: Vec<u8> = targets
+                .iter()
+                .flat_map(|t| t.word().to_le_bytes())
+                .collect();
+            assert_eq!(decoded, words, "{line}");
+        } else {
+            let mut buf = [0u8; MAX_FRAME];
+            assert_eq!(command.encode(&mut buf).unwrap(), frame, "{line}");
+        }
         count += 1;
     }
     assert_eq!(count, 39);

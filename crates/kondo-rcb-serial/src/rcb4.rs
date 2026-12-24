@@ -2,17 +2,24 @@
 
 use crate::error::{Error, Result};
 use crate::link::Link;
+use crate::sent::{REPEATS, Sent};
 use core::time::Duration;
-use kondo_rcb::PersistentWrite;
 use kondo_rcb::rcb4::ram::{self, BlockTable, ServoReading, SupplyVoltage, SystemRegister};
 use kondo_rcb::rcb4::rom::{self, Layout};
 use kondo_rcb::rcb4::{
-    Command, FrameCount, IcsNumber, MAX_FRAME, MAX_REPLY, RamAddr, Reply, Response, ServoMap,
-    ServoParam, ServoTarget, UpdateFlag, VERSION_LEN, code,
+    Command, FrameCount, IcsNumber, MAX_FRAME, MAX_REPLY, Position, RamAddr, Reply, Response,
+    ServoMap, ServoParam, ServoTarget, UpdateFlag, VERSION_LEN, code,
 };
+use kondo_rcb::{Hazard, HoldMayFree, PersistentWrite};
 use serialport::Parity;
+use std::time::Instant;
 
 pub use kondo_rcb::rcb4::ram::BaudRate;
+
+/// Silence before each frame of the send-only path. fw p.9: the board gives up a
+/// command when 150 us pass between two bytes; 20 ms also covers 128 bytes still on
+/// the way through a USB adapter at 115200.
+const RESYNC_PAUSE: Duration = Duration::from_millis(20);
 
 /// What the board answered. NAK is reported as [`Error::Nak`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,30 +31,64 @@ pub enum Outcome {
 }
 
 /// Client for one RCB-4.
+///
+/// Every method that exchanges frames takes at most one timeout in total
+/// ([`Self::recover`]: four). The `send_*` methods read nothing.
 #[derive(Debug)]
 pub struct Rcb4 {
     link: Link,
     /// Command code of the exchange that failed.
     failed: Option<u8>,
+    /// Nothing is known about what is still on the way from the board.
+    fresh: bool,
 }
 
 impl Rcb4 {
-    /// Open `path` with 8E1. `timeout` is the longest silence accepted.
+    /// Open `path` with 8E1. `timeout` is the total time of one call.
+    ///
+    /// Nothing is sent here, so that the `send_*` methods work on a board that does
+    /// not answer. The first other call drains the line and probes it first.
     pub fn open(path: &str, baud: BaudRate, timeout: Duration) -> Result<Self> {
-        Ok(Self {
-            link: Link::open(path, baud.bps(), Parity::Even, timeout)?,
-            failed: None,
-        })
+        Ok(Self::with_link(Link::open(
+            path,
+            baud.bps(),
+            Parity::Even,
+            timeout,
+        )?))
     }
 
-    /// Wrap an open port (tests).
+    /// Wrap an open port (tests), set to 115200 8E1 and treated like a new one.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn from_port(port: Box<dyn serialport::SerialPort>) -> Self {
+        let link = Link::with_port(
+            port,
+            BaudRate::B115200.bps(),
+            Parity::Even,
+            Duration::from_secs(1),
+        )
+        .expect("the test port accepts its settings");
+        Self::with_link(link)
+    }
+
+    const fn with_link(link: Link) -> Self {
         Self {
-            link: Link::from_port(port),
+            link,
             failed: None,
+            fresh: true,
         }
+    }
+
+    /// Skip the probe of a new client. Only for a line known to carry nothing old.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn assume_synchronized(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Change the total time of one call.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.link.set_timeout(timeout);
     }
 
     /// Whether [`Self::recover`] is needed.
@@ -61,42 +102,65 @@ impl Rcb4 {
         if let Some(hazard) = command.hazard() {
             return Err(Error::NeedsConfirmation(hazard));
         }
-        self.transact(command)
+        self.transact(command, self.link.deadline())
     }
 
-    /// Send any command, including ROM writes, home positions and servo settings.
+    /// Send a ROM write, home position, servo setting or board state command. A
+    /// `0x7FFF` target is not confirmed by this; see [`Self::execute_7fff`].
     pub fn execute_confirmed(
         &mut self,
         command: &Command,
         _confirmation: PersistentWrite,
     ) -> Result<Outcome> {
-        self.transact(command)
+        if command.hazard() == Some(Hazard::HoldMayFree) {
+            return Err(Error::NeedsConfirmation(Hazard::HoldMayFree));
+        }
+        self.transact(command, self.link.deadline())
     }
 
-    fn transact(&mut self, command: &Command) -> Result<Outcome> {
+    /// Send a movement that contains `0x7FFF`.
+    pub fn execute_7fff(
+        &mut self,
+        command: &Command,
+        _confirmation: HoldMayFree,
+    ) -> Result<Outcome> {
+        match command.hazard() {
+            Some(hazard) if hazard != Hazard::HoldMayFree => Err(Error::NeedsConfirmation(hazard)),
+            _ => self.transact(command, self.link.deadline()),
+        }
+    }
+
+    fn transact(&mut self, command: &Command, deadline: Instant) -> Result<Outcome> {
         if self.failed.is_some() {
             return Err(Error::Desynchronized);
         }
         let mut buf = [0u8; MAX_FRAME];
         let frame = command.encode(&mut buf)?;
-        let result = self.exchange(command, frame);
+        // Input nobody asked for, such as a second copy of a reply, means the line
+        // cannot be trusted either.
+        if self.fresh || self.link.pending()? {
+            let _ = self.sync(deadline, self.link.timeout() / 4)?;
+        }
+        let result = self.exchange(command, frame, deadline);
         if result.as_ref().is_err_and(|e| !matches!(e, Error::Nak)) {
             self.failed = Some(command.code());
         }
         result
     }
 
-    fn exchange(&mut self, command: &Command, frame: &[u8]) -> Result<Outcome> {
-        self.link.clear_input()?;
-        self.link.send(frame)?;
+    fn exchange(&mut self, command: &Command, frame: &[u8], deadline: Instant) -> Result<Outcome> {
+        self.link.send(frame, deadline)?;
         let mut reply = [0u8; MAX_REPLY];
-        let size = self.link.read_byte()?;
+        let size = self.link.read_byte(deadline)?;
         let n = usize::from(size);
         if !(4..=MAX_REPLY).contains(&n) {
             return Err(Error::Unexpected(size));
         }
         reply[0] = size;
-        self.link.read_exact(&mut reply[1..n])?;
+        self.link.read_exact(&mut reply[1..n], deadline)?;
+        if self.link.pending()? {
+            return Err(Error::Stray);
+        }
         let reply = Reply::decode(&reply[..n])?;
         match reply.respond_to(command.code(), command.expects())? {
             Response::Ack => Ok(Outcome::Ack),
@@ -105,12 +169,11 @@ impl Rcb4 {
         }
     }
 
-    /// Resynchronise after a failure.
+    /// Drain, probe, drain. Returns the data of the probe's reply.
     ///
-    /// Waits for silence, sends a probe whose command code differs from the failed
-    /// one, and discards everything up to the probe's reply. The board handles
-    /// commands in order, so nothing older can follow it.
-    pub fn recover(&mut self) -> Result<()> {
+    /// The probe's command code differs from the failed one. The board handles
+    /// commands in order, so nothing older can follow its reply.
+    pub(crate) fn sync(&mut self, deadline: Instant, quiet: Duration) -> Result<Vec<u8>> {
         let probe = if self.failed == Some(code::VERSION) {
             Command::Acknowledge { long: true }
         } else {
@@ -124,23 +187,40 @@ impl Rcb4 {
         // Until it succeeds, remember this probe as the failed exchange, so that a
         // repeated recover asks with the other one and cannot accept the late answer.
         self.failed = Some(probe.code());
-        let _stale = self.link.read_until_quiet()?;
+        self.link
+            .read_until_quiet(&mut Vec::new(), quiet, deadline)?;
         let mut buf = [0u8; MAX_FRAME];
-        self.link.send(probe.encode(&mut buf)?)?;
-        let got = self.link.read_until_quiet()?;
+        self.link.send(probe.encode(&mut buf)?, deadline)?;
+        let mut got = vec![self.link.read_byte(deadline)?];
+        self.link.read_until_quiet(&mut got, quiet, deadline)?;
         let tail = got.len().checked_sub(len).ok_or(Error::Timeout)?;
         let reply = Reply::decode(&got[tail..])?;
         match reply.respond_to(probe.code(), probe.expects())? {
             Response::Nak => Err(Error::Nak),
-            _ => {
+            response => {
                 self.failed = None;
-                Ok(())
+                self.fresh = false;
+                Ok(match response {
+                    Response::Data(d) => d.to_vec(),
+                    _ => Vec::new(),
+                })
             }
         }
     }
 
-    fn data(&mut self, command: &Command) -> Result<Vec<u8>> {
-        match self.execute(command)? {
+    /// Resynchronise after a failure. Takes at most four timeouts, and assumes that
+    /// a late reply does not come after one timeout of silence.
+    pub fn recover(&mut self) -> Result<()> {
+        let timeout = self.link.timeout();
+        let _ = self.sync(Instant::now() + timeout * 4, timeout)?;
+        Ok(())
+    }
+
+    fn data(&mut self, command: &Command, deadline: Instant) -> Result<Vec<u8>> {
+        if let Some(hazard) = command.hazard() {
+            return Err(Error::NeedsConfirmation(hazard));
+        }
+        match self.transact(command, deadline)? {
             Outcome::Data(d) => Ok(d),
             Outcome::Ack => Err(Error::Unexpected(kondo_rcb::rcb4::ACK)),
         }
@@ -148,7 +228,7 @@ impl Rcb4 {
 
     /// The 32 byte version string. Also the read-only identification of the board.
     pub fn version(&mut self) -> Result<Vec<u8>> {
-        self.data(&Command::Version)
+        self.data(&Command::Version, self.link.deadline())
     }
 
     /// Communication check.
@@ -160,47 +240,69 @@ impl Rcb4 {
     /// Read RAM. One byte reads are widened to two, so that data `0x15` is never
     /// mistaken for a NAK.
     pub fn read_ram(&mut self, address: u16, len: u8) -> Result<Vec<u8>> {
+        let deadline = self.link.deadline();
+        self.ram(address, len, deadline)
+    }
+
+    fn ram(&mut self, address: u16, len: u8, deadline: Instant) -> Result<Vec<u8>> {
         if len != 1 {
-            return self.data(&ram::read(address, len)?);
+            return self.data(&ram::read(address, len)?, deadline);
         }
         let first = RamAddr::new(address)?.value();
         let start = first.min(RamAddr::END - 2);
-        let mut data = self.data(&ram::read(start, 2)?)?;
+        let mut data = self.data(&ram::read(start, 2)?, deadline)?;
         Ok(vec![data.swap_remove(usize::from(first - start))])
+    }
+
+    fn system(&mut self, deadline: Instant) -> Result<SystemRegister> {
+        let d = self.ram(ram::SYSTEM, 2, deadline)?;
+        Ok(SystemRegister(u16::from_le_bytes([d[0], d[1]])))
     }
 
     /// The system register.
     pub fn system_register(&mut self) -> Result<SystemRegister> {
-        let d = self.read_ram(ram::SYSTEM, 2)?;
-        Ok(SystemRegister(u16::from_le_bytes([d[0], d[1]])))
+        let deadline = self.link.deadline();
+        self.system(deadline)
     }
 
-    fn system_write(&mut self, command: &Command) -> Result<()> {
-        // Baud bits are preserved by the typed builders.
-        let _ = self.execute_confirmed(command, PersistentWrite::i_intend_to_change_the_board())?;
+    /// For the typed builders of [`rom`], which keep the baud bits.
+    fn system_write(&mut self, command: &Command, deadline: Instant) -> Result<()> {
+        let _ = self.transact(command, deadline)?;
         Ok(())
     }
 
     /// Stop the ROM program (and the jump vector); servo output stays on.
     pub fn suspend_rom_program(&mut self) -> Result<()> {
-        let system = self.system_register()?;
-        self.system_write(&rom::suspend(system)?)
+        let deadline = self.link.deadline();
+        let system = self.system(deadline)?;
+        self.system_write(&rom::suspend(system)?, deadline)
     }
 
     /// Run the ROM program again, with jump vector and ICS on.
     pub fn resume_rom_program(&mut self) -> Result<()> {
-        let system = self.system_register()?;
-        self.system_write(&rom::resume(system)?)
+        let deadline = self.link.deadline();
+        let system = self.system(deadline)?;
+        self.system_write(&rom::resume(system)?, deadline)
     }
 
     /// Play a HeartToHeart4 motion: suspend, reset the program counter, CALL, resume.
+    /// The five exchanges share one timeout.
     ///
     /// If a step fails the ROM program may be left suspended.
     pub fn play_motion(&mut self, layout: Layout, number: u8) -> Result<()> {
-        let system = self.system_register()?;
+        let deadline = self.link.deadline();
+        let system = self.system(deadline)?;
         for command in layout.play_motion(number, system)? {
-            self.system_write(&command)?;
+            self.system_write(&command, deadline)?;
         }
+        Ok(())
+    }
+
+    fn movement(&mut self, command: &Command, deadline: Instant) -> Result<()> {
+        if let Some(hazard) = command.hazard() {
+            return Err(Error::NeedsConfirmation(hazard));
+        }
+        let _ = self.transact(command, deadline)?;
         Ok(())
     }
 
@@ -211,13 +313,13 @@ impl Rcb4 {
         frames: FrameCount,
         target: ServoTarget,
     ) -> Result<()> {
-        let _ = self.execute(&Command::SingleServo {
+        let command = Command::SingleServo {
             ics,
             update: UpdateFlag::Set,
             frames,
             target,
-        })?;
-        Ok(())
+        };
+        self.movement(&command, self.link.deadline())
     }
 
     /// Command several servos in one frame.
@@ -226,31 +328,85 @@ impl Rcb4 {
         frames: FrameCount,
         targets: &ServoMap<ServoTarget>,
     ) -> Result<()> {
-        let _ = self.execute(&Command::ConstFrameServo {
-            update: UpdateFlag::Set,
-            frames,
-            targets: *targets,
-        })?;
-        Ok(())
-    }
-
-    fn all(&mut self, servos: &[IcsNumber], target: ServoTarget) -> Result<()> {
-        let mut map = ServoMap::new();
-        for ics in servos {
-            let _ = map.insert(*ics, target);
-        }
-        self.set_servos(FrameCount::ONE, &map)
+        self.movement(&together(frames, targets), self.link.deadline())
     }
 
     /// Ask the board to switch the servos' torque off. An ACK is not proof that they
-    /// are limp.
+    /// are limp. If the board does not answer, use [`Self::send_free`].
     pub fn free(&mut self, servos: &[IcsNumber]) -> Result<()> {
-        self.all(servos, ServoTarget::Free)
+        self.set_servos(FrameCount::ONE, &all(servos, ServoTarget::Free))
     }
 
-    /// Ask the board to hold. See [`ServoTarget::Hold`] for how well this is known.
-    pub fn hold(&mut self, servos: &[IcsNumber]) -> Result<()> {
-        self.all(servos, ServoTarget::Hold)
+    /// Hold by sending each servo the position last measured, and return them.
+    ///
+    /// Nothing is sent unless every servo has a measured position in range. The board
+    /// gives no age for that register: a servo that stopped answering keeps an old
+    /// value, and would be moved there.
+    pub fn hold_measured(&mut self, servos: &[IcsNumber]) -> Result<ServoMap<Position>> {
+        let deadline = self.link.deadline();
+        let table = self.table(deadline)?;
+        let readings = self.positions(&table, servos, deadline)?;
+        let mut targets = ServoMap::new();
+        let mut held = ServoMap::new();
+        for ics in servos {
+            let position = readings
+                .get(*ics)
+                .and_then(ServoReading::measured_position)
+                .ok_or(Error::NoPosition(ics.value()))?;
+            let _ = targets.insert(*ics, ServoTarget::Position(position));
+            let _ = held.insert(*ics, position);
+        }
+        self.movement(&together(FrameCount::ONE, &targets), deadline)?;
+        Ok(held)
+    }
+
+    /// Send the word `0x7FFF`. This is **not** the ordinary way to hold, which is
+    /// [`Self::hold_measured`]: see [`HoldMayFree::TEXT`].
+    pub fn send_7fff(&mut self, servos: &[IcsNumber], confirmation: HoldMayFree) -> Result<()> {
+        let command = together(FrameCount::ONE, &all(servos, ServoTarget::Hold));
+        let _ = self.execute_7fff(&command, confirmation)?;
+        Ok(())
+    }
+
+    fn unanswered(&mut self, commands: &[Command]) -> Result<Sent> {
+        let mut frames = Vec::new();
+        for command in commands {
+            let mut buf = [0u8; MAX_FRAME];
+            frames.push(command.encode(&mut buf)?.to_vec());
+        }
+        // Replies may arrive later: whatever happens next has to recover first.
+        if let Some(command) = commands.first() {
+            let _ = self.failed.get_or_insert(command.code());
+        }
+        let mut steps = Vec::new();
+        for _ in 0..REPEATS {
+            steps.extend(frames.iter().map(|f| (RESYNC_PAUSE, f.as_slice())));
+        }
+        self.link.send_unanswered(&steps)?;
+        Ok(Sent {
+            frames: steps.len(),
+        })
+    }
+
+    /// Send FREE without reading anything: works while desynchronised and with a
+    /// dead reply line. Each frame goes out [`REPEATS`] times after a pause.
+    ///
+    /// A running ROM program can overwrite the targets; see
+    /// [`Self::send_stop_and_free`].
+    pub fn send_free(&mut self, servos: &[IcsNumber]) -> Result<Sent> {
+        let free = together(FrameCount::ONE, &all(servos, ServoTarget::Free));
+        self.unanswered(&[free])
+    }
+
+    /// Switch the ROM program and jump vector off without reading anything.
+    pub fn send_stop_rom_program(&mut self) -> Result<Sent> {
+        self.unanswered(&[rom::stop_rom_program()?])
+    }
+
+    /// Stop the ROM program, then FREE, without reading anything.
+    pub fn send_stop_and_free(&mut self, servos: &[IcsNumber]) -> Result<Sent> {
+        let free = together(FrameCount::ONE, &all(servos, ServoTarget::Free));
+        self.unanswered(&[rom::stop_rom_program()?, free])
     }
 
     /// Change stretch or speed of servos.
@@ -274,23 +430,38 @@ impl Rcb4 {
         Ok(SupplyVoltage::from_ram(&d)?)
     }
 
-    /// The servo assignment table of the board.
-    pub fn block_table(&mut self) -> Result<BlockTable> {
-        let d = self.read_ram(ram::ICS_ASSIGNMENT, BlockTable::LEN)?;
+    fn table(&mut self, deadline: Instant) -> Result<BlockTable> {
+        let d = self.ram(ram::ICS_ASSIGNMENT, BlockTable::LEN, deadline)?;
         Ok(BlockTable::from_ram(&d)?)
     }
 
+    /// The servo assignment table of the board.
+    pub fn block_table(&mut self) -> Result<BlockTable> {
+        let deadline = self.link.deadline();
+        self.table(deadline)
+    }
+
     /// Measured and output registers of `servos`, in as few reads as the 128 byte
-    /// limit allows. Unassigned servos are absent from the result.
+    /// limit allows, within one timeout. Unassigned servos are absent.
     pub fn read_positions(
         &mut self,
         table: &BlockTable,
         servos: &[IcsNumber],
     ) -> Result<ServoMap<ServoReading>> {
+        let deadline = self.link.deadline();
+        self.positions(table, servos, deadline)
+    }
+
+    fn positions(
+        &mut self,
+        table: &BlockTable,
+        servos: &[IcsNumber],
+        deadline: Instant,
+    ) -> Result<ServoMap<ServoReading>> {
         let mut out = ServoMap::new();
         let mut from = 0;
         while let Some((start, len, next)) = table.next_read(servos, from) {
-            let data = self.read_ram(start, len)?;
+            let data = self.ram(start, len, deadline)?;
             for ics in servos.iter().filter(|s| (from..next).contains(&s.value())) {
                 let Some(block) = table.address(*ics) else {
                     continue;
@@ -308,5 +479,21 @@ impl Rcb4 {
             from = next;
         }
         Ok(out)
+    }
+}
+
+fn all(servos: &[IcsNumber], target: ServoTarget) -> ServoMap<ServoTarget> {
+    let mut map = ServoMap::new();
+    for ics in servos {
+        let _ = map.insert(*ics, target);
+    }
+    map
+}
+
+fn together(frames: FrameCount, targets: &ServoMap<ServoTarget>) -> Command {
+    Command::ConstFrameServo {
+        update: UpdateFlag::Set,
+        frames,
+        targets: *targets,
     }
 }
