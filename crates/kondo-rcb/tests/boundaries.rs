@@ -135,13 +135,13 @@ fn hazards_of_rcb4_writes() {
             "{address:#X}"
         );
     }
-    for address in [0x0038, 0x003A, 0x003C, 0x0043] {
+    for address in [0x0038, 0x003A, 0x003C, 0x0041] {
         assert_eq!(hazard(address, &[0]), None, "{address:#X}");
     }
     // A range that runs into guarded RAM is guarded.
-    assert!(hazard(0x0043, &[0, 0]).is_some());
+    assert!(hazard(0x0041, &[0, 0]).is_some());
     assert!(hazard(0x0037, &[0, 0]).is_some());
-    assert!(hazard(0x0042, &[0, 0]).is_none());
+    assert!(hazard(0x0040, &[0, 0]).is_none());
     let to = |dst| Command::Mov {
         dst,
         src: Source::Literal(Bytes::new(&[0]).unwrap()),

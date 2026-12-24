@@ -23,7 +23,8 @@ pub const PIO_VALUE: u16 = 0x003A;
 /// First down timer.
 pub const TIMER: u16 = 0x003C;
 /// ICS0 assignment address. fw p.3 and prog p.2 say 0x0044; fw p.16 says 0x0042,
-/// which is timer 3. 0x0044 is used here.
+/// which is timer 3. 0x0044 is used here. If p.16 is right, every entry read from
+/// here belongs to the servo one below: read `0x0042..0x008C` to decide.
 pub const ICS_ASSIGNMENT: u16 = 0x0044;
 /// Jump vector table pointer.
 pub const JUMP_VECTOR: u16 = 0x008C;
@@ -35,12 +36,13 @@ pub const SERVO_BLOCK: u16 = 20;
 pub const USER_FREE: u16 = USER + 36 * SERVO_BLOCK;
 
 /// The half-open RAM range a raw write may touch without confirmation: PIO and
-/// timers.
+/// timers 0 to 2. Timer 3 at `0x0042` needs confirmation, because fw p.16 puts the
+/// assignment of servo 0 there.
 ///
 /// Everything else can act on motion: the A/D references (fw p.11), and in the
 /// HeartToHeart4 layout the vector jump table with its ROM CALL targets at
 /// `0x0357..0x0457` and the counters and variables behind it (prog p.4-6).
-pub const UNGUARDED: (u16, u16) = (PIO_DIRECTION, ICS_ASSIGNMENT);
+pub const UNGUARDED: (u16, u16) = (PIO_DIRECTION, ICS_ASSIGNMENT - 2);
 
 fn ram(address: u16) -> Result<RamAddr> {
     RamAddr::new(address)
@@ -549,6 +551,18 @@ impl BlockTable {
     /// `(address, len, next)`. `len` keeps the whole reply within 128 bytes.
     #[must_use]
     pub fn next_read(&self, wanted: &[IcsNumber], from: u8) -> Option<(u16, u8, u8)> {
+        self.next_span(wanted, from, ServoReading::OFFSET, ServoReading::LEN)
+    }
+
+    /// Like [`Self::next_read`], for the `len` bytes at `offset` of each block.
+    #[must_use]
+    pub fn next_span(
+        &self,
+        wanted: &[IcsNumber],
+        from: u8,
+        offset: u16,
+        len: u16,
+    ) -> Option<(u16, u8, u8)> {
         const MAX_DATA: u16 = 125;
         let mut span: Option<(u16, u16)> = None;
         let mut next = 36;
@@ -556,8 +570,8 @@ impl BlockTable {
             let Some(block) = self.address(ics) else {
                 continue;
             };
-            let lo = block + ServoReading::OFFSET;
-            let hi = lo + ServoReading::LEN;
+            let lo = block + offset;
+            let hi = lo + len;
             let merged = match span {
                 None => (lo, hi),
                 Some((a, b)) => (a.min(lo), b.max(hi)),

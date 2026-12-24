@@ -214,7 +214,7 @@ acknowledged**. Each frame goes out three times; queued output is discarded firs
 | Board | Half a command from an interrupted write | Evidence |
 | --- | --- | --- |
 | RCB-4 | A command ends when 150 us pass between bytes (fw p.9, text and flow chart: after the timeout the checksum is tested, then NAK or execution, then reception starts again). A 20 ms pause before each frame covers that and 128 bytes (12 ms at 115200) still in a USB adapter. | send `free_reaches_a_board_that_holds_half_a_command`: a model that frames on a pause; a PTY cannot resolve 150 us |
-| RCB-3 | **No timeout is documented** (p.8). The waiting command takes the first bytes; it may then execute with them as its data. Three copies of at least 55 bytes exceed the longest command (54), so a later copy starts clean. | reasoning only; measure |
+| RCB-3 | **No timeout is documented** (p.8). The waiting command takes the first bytes; it may then execute with them as its data. A round of FREE is 55 bytes with its handshake (stop and FREE: 62), more than the longest command (54), so a later copy starts clean. **`send_stop` alone is only 3 x 7 = 21 bytes**: a half received long command swallows them all and the stop has no effect. Use `send_stop_and_free` or `send_free`. Zero padding is not used: the documents do not say what the board does with it, and it would complete the unfinished command with zeros. | reasoning only; measure |
 
 FREE needs ICS output on (system register bit 0); neither path changes it. A
 running ROM program or motion can overwrite FREE: stop first.
@@ -226,7 +226,7 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 | # | Where | Problem | Choice |
 | --- | --- | --- | --- |
 | 1 | cmd p.3, p.26 | Data replies print size `04h` | size = whole frame (Rcb4BaseLib; nop's run: 2 data bytes gave 5) |
-| 2 | fw p.16 vs fw p.3, prog p.2 | Assignment table at 0x0042 or 0x0044 (0x0042 is timer 3) | 0x0044 |
+| 2 | fw p.16 vs fw p.3, prog p.2 | p.16 draws the assignment table at 0x0042 (ICS0) to 0x0088 (ICS35); p.3 puts timer 3 at 0x0042 and the table at 0x0044 | 0x0044 (two sources against one); raw writes from 0x0042 need confirmation. **Decide on the board before any position read or hold**: `rcb4 read-ram 0x42 74` (`read_ram(0x0042, 74)`). If p.16 is right, the first word is a servo block address and every servo read here is off by one |
 | 3 | cmd p.15 | 0x0E checksum "up to 16 bytes before the end" | 1 byte, as every other command |
 | 4 | cmd p.13 | Carry compare bit reads "1: ON 1: OFF" | 1 on, 0 off |
 | 5 | fw p.15 | Example byte `BD` explained as "C=0, Z=0" | follow the bit diagram (zero condition is 1) |
@@ -250,5 +250,7 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 | 23 | r3 p.33 | "7 byte" but eight drawn; "6 bit" in 7 bit fields | 8 bytes, 7 bits |
 | 24 | r3 p.18 | Motion tag name encoding | raw 32 bytes |
 | 25 | r3 p.37 | P1, P2, N1, N2 meaning | raw words |
-| 26 | prog p.4-6, fw p.11 | Which RAM a raw write can use to move something | only PIO and timers (0x38-0x43) are free; A/D references, jump table (0x357-0x456), variables and the rest need confirmation |
-| 27 | r3 p.15-17, p.20-42 | Data replies can start with `FD`-`FF` like a notification | by the expected length: a notification is one only if more follows within 20 ms (at most a quarter of the timeout) and its own checksum fits |
+| 26 | prog p.4-6, fw p.11, p.16 | Which RAM a raw write can use to move something | only PIO and timers 0-2 (0x38-0x41) are free; A/D references, timer 3 (row 2), jump table (0x357-0x456), variables and the rest need confirmation |
+| 27 | r3 p.15-17, p.20-42 | Data replies can start with `FD`-`FF` like a notification | by the expected length: a notification is one only if more follows within 20 ms (at most a quarter of the timeout) and its own checksum fits; #23 is the exception: its first byte (supply, high byte) is taken to be below `FD` |
+| 28 | cmd p.13-14 | JUMP, CALL and RETURN move the program counter | need confirmation; `play_motion` builds its own CALL from a motion number |
+| 29 | fw p.16-19 | Holding by sending the measured value | refused with ICS output off (system bit 0; that the value is then not refreshed is assumed) and with a mixing gain other than 0 (the output is shifted by it) |

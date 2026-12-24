@@ -4,7 +4,9 @@ use crate::error::{Error, Result};
 use crate::link::Link;
 use crate::sent::{REPEATS, Sent};
 use core::time::Duration;
-use kondo_rcb::rcb4::ram::{self, BlockTable, ServoReading, SupplyVoltage, SystemRegister};
+use kondo_rcb::rcb4::ram::{
+    self, BlockTable, ServoBlock, ServoReading, SupplyVoltage, SystemRegister,
+};
 use kondo_rcb::rcb4::rom::{self, Layout};
 use kondo_rcb::rcb4::{
     Command, FrameCount, IcsNumber, MAX_FRAME, MAX_REPLY, Position, RamAddr, Reply, Response,
@@ -331,20 +333,35 @@ impl Rcb4 {
 
     /// Hold by sending each servo the position last measured, and return them.
     ///
-    /// Nothing is sent unless every servo has a measured position in range. The board
-    /// gives no age for that register: a servo that stopped answering keeps an old
-    /// value, and would be moved there.
+    /// Nothing is sent when the ICS output is off, when a servo has mixing with a
+    /// gain other than 0, or without a measured position in range. The board gives
+    /// no age for that register: a servo that stopped answering keeps an old value,
+    /// and would be moved there.
     pub fn hold_measured(&mut self, servos: &[IcsNumber]) -> Result<ServoMap<Position>> {
+        // From the measured value to the second mixing gain (fw p.16).
+        const FROM: u16 = ServoReading::OFFSET;
+        const LEN: usize = ServoBlock::LEN - FROM as usize;
         let deadline = self.link.deadline();
+        if !self.system(deadline)?.has(SystemRegister::ICS) {
+            return Err(Error::IcsOutputOff);
+        }
         let table = self.table(deadline)?;
-        let readings = self.positions(&table, servos, deadline)?;
+        let blocks = self.blocks::<LEN>(&table, servos, FROM, deadline)?;
         let mut targets = ServoMap::new();
         let mut held = ServoMap::new();
         for ics in servos {
-            let position = readings
-                .get(*ics)
-                .and_then(ServoReading::measured_position)
-                .ok_or(Error::NoPosition(ics.value()))?;
+            let missing = || Error::NoPosition(ics.value());
+            let block = blocks.get(*ics).ok_or_else(missing)?;
+            // +16 and +19 of the block; bit 7 is the sign (fw p.18).
+            let gains = [block[16 - FROM as usize], block[19 - FROM as usize]];
+            if gains.iter().any(|g| g & 0x7F != 0) {
+                return Err(Error::MixingActive(ics.value()));
+            }
+            let measured = ServoReading {
+                measured: i16::from_le_bytes([block[0], block[1]]),
+                output: 0,
+            };
+            let position = measured.measured_position().ok_or_else(missing)?;
             let _ = targets.insert(*ics, ServoTarget::Position(position));
             let _ = held.insert(*ics, position);
         }
@@ -450,23 +467,39 @@ impl Rcb4 {
         servos: &[IcsNumber],
         deadline: Instant,
     ) -> Result<ServoMap<ServoReading>> {
+        let blocks = self.blocks::<4>(table, servos, ServoReading::OFFSET, deadline)?;
+        let mut out = ServoMap::new();
+        for (ics, [a, b, c, d]) in blocks.iter() {
+            let reading = ServoReading {
+                measured: i16::from_le_bytes([a, b]),
+                output: i16::from_le_bytes([c, d]),
+            };
+            let _ = out.insert(ics, reading);
+        }
+        Ok(out)
+    }
+
+    /// `N` bytes at `offset` of each assigned servo's block.
+    fn blocks<const N: usize>(
+        &mut self,
+        table: &BlockTable,
+        servos: &[IcsNumber],
+        offset: u16,
+        deadline: Instant,
+    ) -> Result<ServoMap<[u8; N]>> {
         let mut out = ServoMap::new();
         let mut from = 0;
-        while let Some((start, len, next)) = table.next_read(servos, from) {
+        while let Some((start, len, next)) = table.next_span(servos, from, offset, N as u16) {
             let data = self.ram(start, len, deadline)?;
             for ics in servos.iter().filter(|s| (from..next).contains(&s.value())) {
                 let Some(block) = table.address(*ics) else {
                     continue;
                 };
-                let at = usize::from(block + ServoReading::OFFSET - start);
-                let Some(&[a, b, c, d]) = data.get(at..at + 4) else {
+                let at = usize::from(block + offset - start);
+                let Some(&bytes) = data.get(at..).and_then(<[u8]>::first_chunk) else {
                     return Err(Error::Protocol(kondo_rcb::Error::Truncated));
                 };
-                let reading = ServoReading {
-                    measured: i16::from_le_bytes([a, b]),
-                    output: i16::from_le_bytes([c, d]),
-                };
-                let _ = out.insert(*ics, reading);
+                let _ = out.insert(*ics, bytes);
             }
             from = next;
         }

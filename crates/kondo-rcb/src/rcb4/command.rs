@@ -688,6 +688,8 @@ impl Command {
                 len,
                 ..
             } => write_hazard((*dst).into(), *len),
+            // They move the program counter, like a write to it (cmd p.13-14).
+            Self::Jump { .. } | Self::Call { .. } | Self::Return => Some(Hazard::SystemState),
             Self::IcsExchangeForbidden { .. } => Some(Hazard::Forbidden),
             Self::SetServoParam { .. } => Some(Hazard::ServoSettings),
             Self::SingleServo {

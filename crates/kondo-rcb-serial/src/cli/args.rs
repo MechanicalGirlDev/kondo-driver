@@ -204,6 +204,9 @@ pub enum Rcb3Commands {
         no_reply: bool,
     },
     /// Stop moving channels
+    ///
+    /// With --no-reply a half received command in the board can swallow the whole
+    /// stop; `free --no-reply` is long enough to get through.
     Stop {
         /// Channels (1-24)
         #[arg(required = true)]

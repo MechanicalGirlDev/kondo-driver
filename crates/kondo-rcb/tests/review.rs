@@ -162,3 +162,25 @@ fn a_one_byte_result_that_is_ack_or_nak_is_ack_or_nak() {
         assert_eq!(format!("{got:?}"), expected);
     }
 }
+
+// fw p.16 draws the assignment table from 0x0042, fw p.3 puts timer 3 there.
+#[test]
+fn timer_3_may_be_the_assignment_of_servo_0() {
+    let hazard = |a, n: usize| ram::write(a, &vec![0; n]).unwrap().hazard();
+    assert!(hazard(0x0042, 2).is_some());
+    assert!(hazard(0x0041, 2).is_some());
+    assert!(hazard(0x0040, 2).is_none());
+}
+
+// cmd p.13-14: each moves the program counter, so the ROM program may move servos.
+#[test]
+fn jump_call_and_return_need_confirmation() {
+    for body in [
+        &[0x07, 0x0B, 0x80, 0x0B, 0x00, 0x00][..],
+        &[0x07, 0x0C, 0x80, 0x0B, 0x00, 0x00],
+        &[0x03, 0x0D],
+    ] {
+        let command = Command::decode(&framed(body)).unwrap();
+        assert!(command.hazard().is_some(), "{command:?}");
+    }
+}

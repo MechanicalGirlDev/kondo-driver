@@ -177,6 +177,11 @@ impl Rcb3 {
         let len = kind.len();
         let settle = SETTLE.min(self.link.timeout() / 4);
         let mut got = Vec::new();
+        // #23 starts with the high byte of the supply word (p.28), which no supply
+        // brings to 0xFD: such a byte always starts a notification.
+        if kind == ReplyKind::Analog {
+            got.push(self.first_reply_byte(deadline)?);
+        }
         for _ in 0..=QUEUE {
             self.fill(&mut got, 1, deadline)?;
             let note = notify::frame_len(got[0]);
@@ -315,6 +320,13 @@ impl Rcb3 {
     }
 
     /// Command #6 without reading anything.
+    ///
+    /// **It can have no effect**: the three copies are 21 bytes with their
+    /// handshakes, and a board still waiting for the rest of a longer command (up to
+    /// 54 bytes) takes all of them as its data. Use [`Self::send_stop_and_free`] or
+    /// [`Self::send_free`], whose frames are long enough. No zero padding: the
+    /// documents do not say what the board does with such bytes, and they would
+    /// complete the unfinished command with zeros.
     pub fn send_stop(&mut self, ports: PortSet) -> Result<Sent> {
         self.unanswered(&[stop_frame(ports)?])
     }

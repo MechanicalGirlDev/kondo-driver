@@ -210,8 +210,9 @@ fn hold_sends_the_measured_positions_or_nothing() {
     let mut table = [0xFFu8; 72];
     table[0..2].copy_from_slice(&[0x90, 0x00]);
     table[4..6].copy_from_slice(&[0xB8, 0x00]);
+    let system = || vec![data(&frame(0x00, &[0x01, 0x00]))];
     let block = |second: u16| {
-        let mut b = vec![0u8; 44];
+        let mut b = vec![0u8; 56];
         b[0..2].copy_from_slice(&6000u16.to_le_bytes());
         b[40..42].copy_from_slice(&second.to_le_bytes());
         vec![data(&frame(0x00, &b))]
@@ -220,6 +221,7 @@ fn hold_sends_the_measured_positions_or_nothing() {
     let (mut board, log) = arm(
         &[],
         vec![
+            system(),
             vec![data(&frame(0x00, &table))],
             block(9000),
             vec![ack(0x10)],
@@ -229,12 +231,15 @@ fn hold_sends_the_measured_positions_or_nothing() {
     assert_eq!(held.get(ics(2)), Some(Position::new(9000).unwrap()));
     // cmd p.17: ICS 0 and 2, one frame, 6000 = 70 17, 9000 = 28 23.
     assert_eq!(
-        written(&log)[2],
+        written(&log)[3],
         [0x0D, 0x10, 5, 0, 0, 0, 0, 1, 0x70, 0x17, 0x28, 0x23, 0xF5]
     );
     // One servo without a position, and one that is not assigned: nothing moves.
     for (servos, reply) in [(both.to_vec(), 0), (vec![ics(1)], 9000)] {
-        let (mut board, log) = arm(&[], vec![vec![data(&frame(0x00, &table))], block(reply)]);
+        let (mut board, log) = arm(
+            &[],
+            vec![system(), vec![data(&frame(0x00, &table))], block(reply)],
+        );
         assert!(matches!(
             board.hold_measured(&servos),
             Err(Error::NoPosition(_))
@@ -251,8 +256,9 @@ fn several_exchanges_share_one_timeout() {
     let (mut board, _) = arm(
         &[],
         vec![
+            slow(frame(0x00, &[0x01, 0x00])),
             slow(frame(0x00, &table)),
-            slow(frame(0x00, &[0x70, 0x17, 0, 0])),
+            slow(frame(0x00, &[0; 16])),
             slow(frame(0x10, &[0x06])),
         ],
     );
@@ -418,4 +424,66 @@ fn rcb3_send_only_leaves_a_healthy_client_desynchronised() {
     let one = PortSet::EMPTY.with(Port::channel(1).unwrap());
     let _ = board.send_free(one).unwrap();
     assert!(board.is_desynchronized());
+}
+
+// Supply 0xFD10 = 64784 and inputs 0: these nine bytes are also a valid reply to #23.
+#[test]
+fn a_late_analog_reply_is_not_replaced_by_a_notification() {
+    let note = [0xFD, 0x10, 0, 0, 0, 0, 0, 0, 0x0D];
+    let mut reply = vec![0x01, 0xF4, 0, 1, 0, 2, 0, 3];
+    reply.push(sum(&reply));
+    let late = Step::Delay(Duration::from_millis(60));
+    let (mut board, _) = hand(
+        &[],
+        vec![handshake(), vec![data(&note), late, data(&reply)]],
+    );
+    let got = board
+        .execute(&kondo_rcb::rcb3::Command::ReadAnalog)
+        .unwrap();
+    assert_eq!(
+        got,
+        Some(kondo_rcb::rcb3::Reply::Analog {
+            supply: 500,
+            inputs: [1, 2, 3],
+        })
+    );
+    assert_eq!(board.poll_notifications().unwrap().len(), 1);
+}
+
+/// Assignment table with ICS 0 at 0x90, and the bytes +4..+20 of its block.
+fn held_servo(system: u8, gain1: u8, gain2: u8) -> Vec<Vec<Step>> {
+    let mut table = [0xFFu8; 72];
+    table[0..2].copy_from_slice(&[0x90, 0x00]);
+    let mut block = [0u8; 16];
+    block[0..2].copy_from_slice(&6000u16.to_le_bytes());
+    block[12] = gain1;
+    block[15] = gain2;
+    vec![
+        vec![data(&frame(0x00, &[system, 0]))],
+        vec![data(&frame(0x00, &table))],
+        vec![data(&frame(0x00, &block))],
+        vec![ack(0x10)],
+    ]
+}
+
+#[test]
+fn hold_is_refused_when_the_measured_value_cannot_be_the_target() {
+    // ICS output off; mixing 1 on; mixing 2 on with a negative sign.
+    for (system, gain1, gain2, reason) in [
+        (0x02, 0, 0, "ICS output"),
+        (0x01, 1, 0, "mixing"),
+        (0x01, 0, 0x81, "mixing"),
+    ] {
+        let (mut board, log) = arm(&[], held_servo(system, gain1, gain2));
+        let error = board.hold_measured(&[ics(0)]).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(written(&log).iter().all(|f| f[1] == 0x00), "{reason}");
+        assert!(!board.is_desynchronized());
+    }
+    // A sign bit with gain 0 adds nothing.
+    let (mut board, log) = arm(&[], held_servo(0x01, 0x80, 0));
+    let _ = board.hold_measured(&[ics(0)]).unwrap();
+    assert_eq!(written(&log)[3][1], 0x10);
+    // MOV RAM -> COM of 16 bytes from 0x94.
+    assert_eq!(written(&log)[2][6..9], [0x94, 0x00, 16]);
 }

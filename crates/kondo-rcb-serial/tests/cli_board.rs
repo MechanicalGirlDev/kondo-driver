@@ -40,6 +40,8 @@ fn rcb4(f: &[u8]) -> Vec<u8> {
         // MOV RAM -> COM (type 0x20): address at 6..8, length at 8.
         0x00 if f[2] == 0x20 => {
             let mut ram = vec![0u8; 0x490];
+            // System register: ICS output on.
+            ram[0] = 1;
             ram[0x44..0x8C].fill(0xFF);
             ram[0x44..0x46].copy_from_slice(&[0x90, 0x00]);
             ram[0x94..0x96].copy_from_slice(&6000u16.to_le_bytes());

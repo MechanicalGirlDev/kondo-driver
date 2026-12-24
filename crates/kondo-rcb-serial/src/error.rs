@@ -33,6 +33,12 @@ pub enum Error {
     /// A servo has no measured position to hold at.
     #[error("no measured position for ICS {0}")]
     NoPosition(u8),
+    /// The measured positions are not refreshed, so none can be held.
+    #[error("the ICS output is off (system register bit 0): measured values may be old")]
+    IcsOutputOff,
+    /// Mixing would shift the held target.
+    #[error("mixing is active for ICS {0}: it would shift the target")]
+    MixingActive(u8),
     /// The board on the port is not the one the command is for.
     #[error("another board answered on this port")]
     WrongBoard,

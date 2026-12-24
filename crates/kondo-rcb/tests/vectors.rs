@@ -1,5 +1,6 @@
-//! Cross-check against bytes that this crate did not produce: synthetic frames in the
-//! shapes of a HeartToHeart4 project and the output of Kondo's Rcb4BaseLib.py.
+//! Two sets of vectors. `rcb4baselib.hex` is the output of Kondo's Rcb4BaseLib.py, an
+//! outside source. `project_shapes.hex` holds synthetic frames made by the author of
+//! this crate: they are no outside evidence and only exercise the decoder.
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 use kondo_rcb::rcb4::*;
