@@ -10,6 +10,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::thread;
 use std::time::Instant;
 
+/// Time each write of the send-only path gets, whatever the client's timeout is.
+pub(crate) const WRITE_LIMIT: Duration = Duration::from_millis(100);
 /// Upper bound on bytes discarded while waiting for silence.
 const DRAIN_LIMIT: usize = 8192;
 
@@ -178,23 +180,67 @@ impl Link {
         }
     }
 
+    /// One write of the send-only path, with its own time. The first write call is
+    /// always made, however late the host is.
+    fn send_own_time(&mut self, bytes: &[u8]) -> Result<()> {
+        self.port.set_timeout(WRITE_LIMIT)?;
+        let mut rest = bytes;
+        let deadline = Instant::now() + WRITE_LIMIT;
+        loop {
+            match self.port.write(rest) {
+                Ok(0) => return Err(Error::Io(ErrorKind::WriteZero.into())),
+                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(timed(e)),
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            self.arm(deadline, None)?;
+        }
+    }
+
     /// Write each frame after its pause, reading nothing. Output still queued is
-    /// discarded first. Bounded by the pauses, the line time and one timeout.
+    /// discarded first. Every frame is attempted; a failure is reported afterwards.
     pub(crate) fn send_unanswered(&mut self, steps: &[(Duration, &[u8])]) -> Result<()> {
-        // 11 bits per byte covers 8E1.
-        let line = |len: usize| Duration::from_secs_f64(len as f64 * 11.0 / f64::from(self.baud));
-        let nominal: Duration = steps.iter().map(|(p, b)| *p + line(b.len())).sum();
-        let times: Vec<Duration> = steps.iter().map(|(_, b)| line(b.len())).collect();
-        let deadline = Instant::now() + nominal + self.timeout;
         // Best effort: a port that cannot discard can still be written to.
         let _ = self.port.clear(ClearBuffer::Output);
-        for ((pause, bytes), time) in steps.iter().zip(times) {
+        let mut first = None;
+        let mut failed = 0;
+        for (pause, bytes) in steps {
             thread::sleep(*pause);
-            if let Err(e) = self.send(bytes, deadline) {
+            if let Err(e) = self.send_own_time(bytes) {
+                // Drop what is stuck, so that the next frame has room.
                 let _ = self.port.clear(ClearBuffer::Output);
-                return Err(e);
+                let _ = first.get_or_insert(e);
+                failed += 1;
             }
-            thread::sleep(time);
+            // 11 bits per byte covers 8E1.
+            thread::sleep(Duration::from_secs_f64(
+                bytes.len() as f64 * 11.0 / f64::from(self.baud),
+            ));
+        }
+        match first {
+            None => Ok(()),
+            Some(first) => Err(Error::SendIncomplete {
+                failed,
+                attempted: steps.len(),
+                first: Box::new(first),
+            }),
+        }
+    }
+
+    /// Append to `got` until it holds `len` bytes.
+    pub(crate) fn read_at_least(
+        &mut self,
+        got: &mut Vec<u8>,
+        len: usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        while got.len() < len {
+            if !self.read_more(got, self.timeout.max(Duration::from_secs(1)), deadline)? {
+                return Err(Error::Timeout);
+            }
         }
         Ok(())
     }

@@ -43,6 +43,17 @@ pub struct Settings {
     pub max_write: usize,
     /// Every write fails.
     pub broken: bool,
+    /// Every write is held up this long first, whatever the port timeout: a stalled
+    /// host.
+    pub stall: Duration,
+    /// This many of the next writes time out.
+    pub fail_writes: usize,
+    /// Writes time out until the output buffer is cleared.
+    pub stuck_output: bool,
+    /// A read of a silent line takes the whole port timeout, as a real one does.
+    pub real_time: bool,
+    /// When each accepted write happened.
+    pub written_at: Vec<std::time::Instant>,
 }
 
 /// Shared view of [`Settings`].
@@ -86,6 +97,11 @@ impl FakePort {
 
     fn lock_settings(&self) -> std::sync::MutexGuard<'_, Settings> {
         self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What is on the way before anything is written.
+    pub fn preload_steps(&mut self, steps: Vec<Step>) {
+        self.queue().extend(steps);
     }
 
     /// Bytes already in the input buffer.
@@ -138,20 +154,33 @@ impl Read for FakePort {
                 }
                 Ok(n)
             }
-            _ => Err(idle()),
+            _ => {
+                drop(rx);
+                if self.lock_settings().real_time {
+                    std::thread::sleep(timeout);
+                }
+                Err(idle())
+            }
         }
     }
 }
 
 impl Write for FakePort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let (max, broken) = {
-            let settings = self.lock_settings();
-            (settings.max_write, settings.broken)
+        let stall = self.lock_settings().stall;
+        std::thread::sleep(stall);
+        let max = {
+            let mut settings = self.lock_settings();
+            if settings.broken || settings.stuck_output {
+                return Err(idle());
+            }
+            if settings.fail_writes > 0 {
+                settings.fail_writes -= 1;
+                return Err(idle());
+            }
+            settings.written_at.push(std::time::Instant::now());
+            settings.max_write
         };
-        if broken {
-            return Err(idle());
-        }
         let taken = if max == 0 {
             buf.len()
         } else {
@@ -253,6 +282,9 @@ impl SerialPort for FakePort {
     fn clear(&self, what: ClearBuffer) -> serialport::Result<()> {
         if matches!(what, ClearBuffer::Input | ClearBuffer::All) {
             self.queue().clear();
+        }
+        if matches!(what, ClearBuffer::Output | ClearBuffer::All) {
+            self.lock_settings().stuck_output = false;
         }
         Ok(())
     }

@@ -20,7 +20,8 @@ fn sum(b: &[u8]) -> u8 {
 enum Model {
     Rcb4,
     Rcb3,
-    Silent,
+    Silent4,
+    Silent3,
 }
 
 fn reply(command: u8, payload: &[u8]) -> Vec<u8> {
@@ -52,7 +53,27 @@ fn rcb4(f: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The answer of an RCB-3 to what arrived before the line paused.
+/// Length of the first frame in `buf`, from the lengths the documents give. Two
+/// writes may arrive in one read, so silence does not separate them.
+fn frame_len(model: Model, buf: &[u8]) -> Option<usize> {
+    let &first = buf.first()?;
+    let len = match (model, first) {
+        // The RCB-4 probe, which an RCB-3 sees too.
+        (_, 0x03) if buf.get(1) == Some(&0xFD) => 3,
+        // r3 p.8, p.19, p.20, p.27: handshake, version, #7, #8, #5, #6.
+        (Model::Rcb3 | Model::Silent3, 0x0D) => 1,
+        (Model::Rcb3 | Model::Silent3, 0xFF) => 2,
+        (Model::Rcb3 | Model::Silent3, 0xFE) => 7,
+        (Model::Rcb3 | Model::Silent3, 0xFD) => 54,
+        (Model::Rcb3 | Model::Silent3, 0xF4) => 4,
+        (Model::Rcb3 | Model::Silent3, 0xF3) => 6,
+        // RCB-4: the size byte (cmd p.1).
+        _ => usize::from(first),
+    };
+    (buf.len() >= len.max(1)).then_some(len.max(1))
+}
+
+/// The answer of an RCB-3 to one frame.
 fn rcb3(f: &[u8]) -> Vec<u8> {
     match f {
         [0x0D] => vec![0x0D],
@@ -75,22 +96,23 @@ fn run(model: Model, args: &[&str]) -> (bool, String, Vec<Vec<u8>>) {
     let (quit, on_quit) = mpsc::channel::<()>();
     let board = thread::spawn(move || {
         let mut got = Vec::new();
-        let mut frame = Vec::new();
+        let mut pending = Vec::new();
         loop {
             let mut buf = [0u8; 256];
-            if let Ok(n) = master.read(&mut buf) {
-                frame.extend_from_slice(&buf[..n]);
-                continue;
+            let read = master.read(&mut buf);
+            if let Ok(n) = read {
+                pending.extend_from_slice(&buf[..n]);
             }
-            if !frame.is_empty() {
+            if let Some(n) = frame_len(model, &pending) {
+                let frame: Vec<u8> = pending.drain(..n).collect();
                 let answer = match model {
                     Model::Rcb4 => rcb4(&frame),
                     Model::Rcb3 => rcb3(&frame),
-                    Model::Silent => Vec::new(),
+                    Model::Silent4 | Model::Silent3 => Vec::new(),
                 };
                 master.write_all(&answer).unwrap();
-                got.push(core::mem::take(&mut frame));
-            } else if on_quit.try_recv().is_ok() {
+                got.push(frame);
+            } else if read.is_err() && on_quit.try_recv().is_ok() {
                 return got;
             }
         }
@@ -176,6 +198,9 @@ fn a_command_for_the_other_board_sends_nothing_that_acts() {
     for args in [
         &["rcb3", "free", "1", "2"][..],
         &["rcb3", "move", "1", "16384"],
+        &["rcb3", "play", "1"],
+        &["--allow-persistent-write", "rcb3", "set-home", "1", "16384"],
+        &["rcb3", "stop", "1"],
     ] {
         let (ok, text, got) = run(Model::Rcb4, args);
         assert!(!ok && text.contains("another board"), "{text}");
@@ -208,18 +233,18 @@ fn rcb3_channel_and_motion_numbers() {
 #[test]
 fn send_only_commands_need_no_board_answer() {
     let (ok, text, got) = run(
-        Model::Silent,
+        Model::Silent4,
         &["rcb4", "free", "--no-reply", "--stop-rom", "0", "2"],
     );
     assert!(ok && text.contains("not acknowledged"), "{text}");
     assert_eq!(got.len(), 6, "{got:02X?}");
     assert!(got.iter().all(|f| f[1] == 0x01 || f[1] == 0x10));
-    for args in [
-        &["rcb4", "suspend", "--no-reply"][..],
-        &["rcb3", "free", "--no-reply", "1"],
-        &["rcb3", "stop", "--no-reply", "1"],
+    for (model, args) in [
+        (Model::Silent4, &["rcb4", "suspend", "--no-reply"][..]),
+        (Model::Silent3, &["rcb3", "free", "--no-reply", "1"]),
+        (Model::Silent3, &["rcb3", "stop", "--no-reply", "1"]),
     ] {
-        let (ok, text, got) = run(Model::Silent, args);
+        let (ok, text, got) = run(model, args);
         assert!(ok && !got.is_empty(), "{args:?}: {text}");
     }
 }
@@ -242,4 +267,22 @@ fn refused_before_anything_is_sent() {
     }
     let (ok, _, got) = run(Model::Rcb4, &["--timeout", "0", "rcb4", "free", "0"]);
     assert!(!ok && got.is_empty());
+}
+
+#[test]
+fn free_without_replies_says_that_nothing_was_sent() {
+    for (model, args) in [
+        (Model::Silent4, &["rcb4", "free", "0"][..]),
+        (Model::Silent3, &["rcb3", "free", "1"]),
+        (Model::Silent4, &["rcb4", "suspend"]),
+    ] {
+        let (ok, text, got) = run(model, args);
+        assert!(!ok && text.contains("was NOT sent"), "{args:?}: {text}");
+        assert!(text.contains("--no-reply"), "{text}");
+        // Only probes went out.
+        assert!(
+            got.iter().all(|f| f == &[0x03, 0xFD, 0x00] || f == &[0x0D]),
+            "{got:02X?}"
+        );
+    }
 }

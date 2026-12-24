@@ -27,8 +27,12 @@ const SETTLE: Duration = Duration::from_millis(20);
 
 /// Client for one RCB-3.
 ///
-/// Every method that exchanges frames takes at most one timeout in total
-/// ([`Self::recover`]: four). The `send_*` methods read nothing.
+/// A call takes at most one timeout ([`Self::recover`]: four), plus two for the
+/// probe of a new client, plus half of one when the handshake answer of a command
+/// that acts comes late. The `send_*` methods read nothing.
+///
+/// For a command that moves or writes, [`Error::ResultUnknown`] means it went out and
+/// its fate is unknown; every other error means it was not sent.
 #[derive(Debug)]
 pub struct Rcb3 {
     link: Link,
@@ -50,7 +54,7 @@ impl Rcb3 {
     }
 
     /// The line settings of this board, for a new client.
-    fn adopt(port: Box<dyn serialport::SerialPort>, timeout: Duration) -> Result<Self> {
+    pub(crate) fn adopt(port: Box<dyn serialport::SerialPort>, timeout: Duration) -> Result<Self> {
         Ok(Self {
             link: Link::with_port(port, BAUD, Parity::None, timeout)?,
             failed: false,
@@ -106,10 +110,12 @@ impl Rcb3 {
         }
         let mut buf = [0u8; MAX_FRAME];
         let frame = command.encode(&mut buf)?;
-        let deadline = self.link.deadline();
         if self.fresh {
-            let _ = self.sync(deadline, self.link.timeout() / 4)?;
+            // The probe has two timeouts of its own.
+            let timeout = self.link.timeout();
+            let _ = self.sync(Instant::now() + timeout * 2, timeout / 4)?;
         }
+        let deadline = self.link.deadline();
         let result = self.exchange(command.reply_kind(), frame, deadline);
         self.failed = result.is_err();
         result
@@ -188,14 +194,19 @@ impl Rcb3 {
             self.fill(&mut got, len, deadline)?;
             let reply = Reply::decode(kind, &got[..len]);
             if let Some(n) = note {
-                if reply.is_ok()
-                    && got.len() == len
-                    && !self.link.read_more(&mut got, settle, deadline)?
-                {
-                    return Ok(reply?);
+                if reply.is_ok() {
+                    // Until there is enough for a notification and something follows
+                    // the reply, or the line is silent.
+                    while got.len() < n.max(len + 1)
+                        && self.link.read_more(&mut got, settle, deadline)?
+                    {}
+                    if got.len() == len {
+                        return Ok(reply?);
+                    }
+                } else {
+                    self.fill(&mut got, n, deadline)?;
                 }
-                self.fill(&mut got, n, deadline)?;
-                if let Ok(notification) = Notification::decode(&got[..n]) {
+                if let Some(Ok(notification)) = got.get(..n).map(Notification::decode) {
                     self.keep(notification);
                     let _ = got.drain(..n);
                     continue;
@@ -230,6 +241,30 @@ impl Rcb3 {
         self.read_pending(deadline)?;
         // Without the handshake answer the command is not sent.
         self.handshake(deadline)?;
+        // Commands that move or write answer with an ACK or not at all. The board is
+        // already waiting, so a late handshake does not shorten their reply's time:
+        // it gets at least half a timeout.
+        let acts = matches!(kind, None | Some(ReplyKind::Ack));
+        let deadline = if acts {
+            deadline.max(Instant::now() + self.link.timeout() / 2)
+        } else {
+            deadline
+        };
+        self.deliver(kind, frame, deadline).map_err(|e| {
+            if acts {
+                Error::ResultUnknown(Box::new(e))
+            } else {
+                e
+            }
+        })
+    }
+
+    fn deliver(
+        &mut self,
+        kind: Option<ReplyKind>,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<Reply>> {
         self.link.send(frame, deadline)?;
         let Some(kind) = kind else {
             return Ok(None);
@@ -263,9 +298,10 @@ impl Rcb3 {
         let mut buf = [0u8; MAX_FRAME];
         self.link
             .send(Command::Version.encode(&mut buf)?, deadline)?;
-        let mut got = vec![self.link.read_byte(deadline)?];
-        self.link.read_until_quiet(&mut got, quiet, deadline)?;
         let len = ReplyKind::Version.len();
+        let mut got = vec![self.link.read_byte(deadline)?];
+        self.link.read_at_least(&mut got, len, deadline)?;
+        self.link.read_until_quiet(&mut got, quiet, deadline)?;
         let tail = got.len().checked_sub(len).ok_or(Error::Timeout)?;
         let Reply::Version(version) = Reply::decode(ReplyKind::Version, &got[tail..])? else {
             return Err(Error::Protocol(kondo_rcb::Error::Malformed(

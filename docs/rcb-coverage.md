@@ -17,7 +17,7 @@ Golden column: **printed** = the document prints these bytes; **derived** = byte
 written out by hand from the field diagram, checksum added by hand. Tests are in
 `crates/kondo-rcb/tests` (`g4` = `golden_rcb4.rs`, `g3` = `golden_rcb3.rs`,
 `b` = `boundaries.rs`, `v` = `vectors.rs`) and `crates/kondo-rcb-serial/tests`
-(`t` = `transaction.rs`, `beh` = `behaviour.rs`, `send` = `send.rs`, `cli` =
+(`t` = `transaction.rs`, `lim` = `limits.rs`, `beh` = `behaviour.rs`, `send` = `send.rs`, `cli` =
 `cli_board.rs`).
 
 ## RCB-4 commands
@@ -161,12 +161,12 @@ supply.
 
 ## Identification when the two USB ports may be swapped
 
-`identify` makes four probes, each a quarter of its timeout: `03 FD 00` (RCB-4
-version, 8E1 at 115200), then `0D` (8N1) with `FF FF` only if `0D` came back, then
-`03 FD 00` at 625000 and 1250000. None of these writes anything. The CLI runs it
-before an RCB-3 command that acts; an RCB-4 command needs the version reply first
-and never sends `0D`. The following is reasoning from UART framing, **not**
-documented by Kondo, and must be measured:
+`identify` makes four probes within its timeout: `03 FD 00` (RCB-4 version, 8E1
+at 115200) with a quarter of it, then `0D` (8N1) with `FF FF` only if `0D` came
+back, with half, then `03 FD 00` at 625000 and 1250000 with an eighth each. None
+of these writes anything. The CLI runs it before an RCB-3 command that acts; an
+RCB-4 command needs the version reply first and never sends `0D`. The following is
+reasoning from UART framing, **not** documented by Kondo, and must be measured:
 
 | Sent | Received by | Expected |
 | --- | --- | --- |
@@ -202,14 +202,25 @@ left after a reply, cause the same or an error. Not detectable:
 
 `timeout` is the total for one call, however the bytes arrive; calls that exchange
 several frames (`read_positions`, `hold_measured`, `play_motion`) share it.
-`recover` takes at most four. Writes are bounded by the same deadline and are not
-flushed, because a flush waits without bound.
+Outside it:
+
+- the probe of a new client, or after input nobody asked for before a call: up to
+  two timeouts of its own, so that it cannot shorten the reply time of a command;
+- an RCB-3 command that acts whose handshake answer came late: its ACK is waited
+  for at least half a timeout.
+
+On the RCB-4, a step of a shared deadline that moves or writes is not sent with
+less than half a timeout left (`TooLate`). For a command that moves or writes,
+`ResultUnknown` means it went out and its fate is unknown. `recover` takes at most
+four timeouts. Writes are not flushed, because a flush waits without bound.
 
 ## FREE and stopping when nothing comes back
 
 `send_free`, `send_stop_rom_program`, `send_stop_and_free` (RCB-3: `send_stop`)
 read nothing, work in the desynchronised state, and report `Sent`: **sent, not
 acknowledged**. Each frame goes out three times; queued output is discarded first.
+Every write has its own 100 ms, whatever the timeout is, and all are attempted
+before a failure is reported (`SendIncomplete`).
 
 | Board | Half a command from an interrupted write | Evidence |
 | --- | --- | --- |

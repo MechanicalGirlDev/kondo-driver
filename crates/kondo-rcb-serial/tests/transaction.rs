@@ -300,14 +300,20 @@ fn rcb3_late_ack_is_drained_by_recover() {
         vec![data(&[0x0D])],
         vec![],
     ]);
-    assert!(matches!(board.stop(PortSet::ALL), Err(Error::Timeout)));
+    assert!(matches!(
+        board.stop(PortSet::ALL),
+        Err(Error::ResultUnknown(_))
+    ));
     assert!(matches!(
         board.stop(PortSet::ALL),
         Err(Error::Desynchronized)
     ));
     board.recover().unwrap();
     // The late ACK was consumed: the next request gets no answer and says so.
-    assert!(matches!(board.stop(PortSet::ALL), Err(Error::Timeout)));
+    assert!(matches!(
+        board.stop(PortSet::ALL),
+        Err(Error::ResultUnknown(_))
+    ));
     assert_eq!(written(&log).len(), 6);
 }
 

@@ -9,7 +9,7 @@ use kondo_rcb::rcb4::ram::{
 };
 use kondo_rcb::rcb4::rom::{self, Layout};
 use kondo_rcb::rcb4::{
-    Command, FrameCount, IcsNumber, MAX_FRAME, MAX_REPLY, Position, RamAddr, Reply, Response,
+    Command, Dest, FrameCount, IcsNumber, MAX_FRAME, MAX_REPLY, Position, RamAddr, Reply, Response,
     ServoMap, ServoParam, ServoTarget, UpdateFlag, VERSION_LEN, code,
 };
 use kondo_rcb::{Hazard, HoldMayFree, PersistentWrite};
@@ -34,8 +34,14 @@ pub enum Outcome {
 
 /// Client for one RCB-4.
 ///
-/// Every method that exchanges frames takes at most one timeout in total
-/// ([`Self::recover`]: four). The `send_*` methods read nothing.
+/// A call that exchanges frames takes at most one timeout ([`Self::recover`]: four),
+/// plus two for the probe of a new client. The `send_*` methods read nothing and do
+/// not depend on the timeout.
+///
+/// For a command that can move or write, [`Error::ResultUnknown`] means it went out
+/// and its fate is unknown; every other error means it was not sent, or the board
+/// refused it ([`Error::Nak`]). Earlier steps of a call with several exchanges may
+/// have taken effect.
 #[derive(Debug)]
 pub struct Rcb4 {
     link: Link,
@@ -56,7 +62,7 @@ impl Rcb4 {
     }
 
     /// The line settings of this board, for a new client.
-    fn adopt(
+    pub(crate) fn adopt(
         port: Box<dyn serialport::SerialPort>,
         baud: BaudRate,
         timeout: Duration,
@@ -96,7 +102,8 @@ impl Rcb4 {
         if let Some(hazard) = command.hazard() {
             return Err(Error::NeedsConfirmation(hazard));
         }
-        self.transact(command, self.link.deadline())
+        let deadline = self.start()?;
+        self.transact(command, deadline)
     }
 
     /// Send a ROM write, home position, servo setting or board state command. A
@@ -109,7 +116,8 @@ impl Rcb4 {
         if command.hazard() == Some(Hazard::HoldMayFree) {
             return Err(Error::NeedsConfirmation(Hazard::HoldMayFree));
         }
-        self.transact(command, self.link.deadline())
+        let deadline = self.start()?;
+        self.transact(command, deadline)
     }
 
     /// Send a movement that contains `0x7FFF`.
@@ -120,7 +128,10 @@ impl Rcb4 {
     ) -> Result<Outcome> {
         match command.hazard() {
             Some(hazard) if hazard != Hazard::HoldMayFree => Err(Error::NeedsConfirmation(hazard)),
-            _ => self.transact(command, self.link.deadline()),
+            _ => {
+                let deadline = self.start()?;
+                self.transact(command, deadline)
+            }
         }
     }
 
@@ -132,14 +143,40 @@ impl Rcb4 {
         let frame = command.encode(&mut buf)?;
         // Input nobody asked for, such as a second copy of a reply, means the line
         // cannot be trusted either.
-        if self.fresh || self.link.pending()? {
+        if self.link.pending()? {
             let _ = self.sync(deadline, self.link.timeout() / 4)?;
         }
-        let result = self.exchange(command, frame, deadline);
-        if result.as_ref().is_err_and(|e| !matches!(e, Error::Nak)) {
-            self.failed = Some(command.code());
+        let acts = acts(command);
+        // Only a later step of a call with several exchanges can get here this late.
+        if acts && deadline.saturating_duration_since(Instant::now()) < self.link.timeout() / 2 {
+            return Err(Error::TooLate);
         }
-        result
+        match self.exchange(command, frame, deadline) {
+            Err(Error::Nak) => Err(Error::Nak),
+            Err(e) => {
+                self.failed = Some(command.code());
+                Err(if acts {
+                    Error::ResultUnknown(Box::new(e))
+                } else {
+                    e
+                })
+            }
+            ok => ok,
+        }
+    }
+
+    /// The deadline of a call that starts now. A new client, or one with input
+    /// nobody asked for, first drains and probes the line with two timeouts of its
+    /// own, so that the probe takes nothing from the call.
+    fn start(&mut self) -> Result<Instant> {
+        if self.failed.is_some() {
+            return Err(Error::Desynchronized);
+        }
+        if self.fresh || self.link.pending()? {
+            let timeout = self.link.timeout();
+            let _ = self.sync(Instant::now() + timeout * 2, timeout / 4)?;
+        }
+        Ok(self.link.deadline())
     }
 
     fn exchange(&mut self, command: &Command, frame: &[u8], deadline: Instant) -> Result<Outcome> {
@@ -186,6 +223,7 @@ impl Rcb4 {
         let mut buf = [0u8; MAX_FRAME];
         self.link.send(probe.encode(&mut buf)?, deadline)?;
         let mut got = vec![self.link.read_byte(deadline)?];
+        self.link.read_at_least(&mut got, len, deadline)?;
         self.link.read_until_quiet(&mut got, quiet, deadline)?;
         let tail = got.len().checked_sub(len).ok_or(Error::Timeout)?;
         let reply = Reply::decode(&got[tail..])?;
@@ -222,7 +260,8 @@ impl Rcb4 {
 
     /// The 32 byte version string. Also the read-only identification of the board.
     pub fn version(&mut self) -> Result<Vec<u8>> {
-        self.data(&Command::Version, self.link.deadline())
+        let deadline = self.start()?;
+        self.data(&Command::Version, deadline)
     }
 
     /// Communication check.
@@ -234,7 +273,7 @@ impl Rcb4 {
     /// Read RAM. One byte reads are widened to two, so that data `0x15` is never
     /// mistaken for a NAK.
     pub fn read_ram(&mut self, address: u16, len: u8) -> Result<Vec<u8>> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         self.ram(address, len, deadline)
     }
 
@@ -255,7 +294,7 @@ impl Rcb4 {
 
     /// The system register.
     pub fn system_register(&mut self) -> Result<SystemRegister> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         self.system(deadline)
     }
 
@@ -267,14 +306,14 @@ impl Rcb4 {
 
     /// Stop the ROM program (and the jump vector); servo output stays on.
     pub fn suspend_rom_program(&mut self) -> Result<()> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         let system = self.system(deadline)?;
         self.system_write(&rom::suspend(system)?, deadline)
     }
 
     /// Run the ROM program again, with jump vector and ICS on.
     pub fn resume_rom_program(&mut self) -> Result<()> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         let system = self.system(deadline)?;
         self.system_write(&rom::resume(system)?, deadline)
     }
@@ -284,7 +323,7 @@ impl Rcb4 {
     ///
     /// If a step fails the ROM program may be left suspended.
     pub fn play_motion(&mut self, layout: Layout, number: u8) -> Result<()> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         let system = self.system(deadline)?;
         for command in layout.play_motion(number, system)? {
             self.system_write(&command, deadline)?;
@@ -313,7 +352,8 @@ impl Rcb4 {
             frames,
             target,
         };
-        self.movement(&command, self.link.deadline())
+        let deadline = self.start()?;
+        self.movement(&command, deadline)
     }
 
     /// Command several servos in one frame.
@@ -322,7 +362,8 @@ impl Rcb4 {
         frames: FrameCount,
         targets: &ServoMap<ServoTarget>,
     ) -> Result<()> {
-        self.movement(&together(frames, targets), self.link.deadline())
+        let deadline = self.start()?;
+        self.movement(&together(frames, targets), deadline)
     }
 
     /// Ask the board to switch the servos' torque off. An ACK is not proof that they
@@ -337,11 +378,15 @@ impl Rcb4 {
     /// gain other than 0, or without a measured position in range. The board gives
     /// no age for that register: a servo that stopped answering keeps an old value,
     /// and would be moved there.
+    ///
+    /// The checks and the write are separate exchanges. A running ROM program can
+    /// switch the ICS output, change mixing or move a servo in between; use
+    /// [`Self::suspend_rom_program`] first where that matters.
     pub fn hold_measured(&mut self, servos: &[IcsNumber]) -> Result<ServoMap<Position>> {
         // From the measured value to the second mixing gain (fw p.16).
         const FROM: u16 = ServoReading::OFFSET;
         const LEN: usize = ServoBlock::LEN - FROM as usize;
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         if !self.system(deadline)?.has(SystemRegister::ICS) {
             return Err(Error::IcsOutputOff);
         }
@@ -446,7 +491,7 @@ impl Rcb4 {
 
     /// The servo assignment table of the board.
     pub fn block_table(&mut self) -> Result<BlockTable> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         self.table(deadline)
     }
 
@@ -457,7 +502,7 @@ impl Rcb4 {
         table: &BlockTable,
         servos: &[IcsNumber],
     ) -> Result<ServoMap<ServoReading>> {
-        let deadline = self.link.deadline();
+        let deadline = self.start()?;
         self.positions(table, servos, deadline)
     }
 
@@ -505,6 +550,14 @@ impl Rcb4 {
         }
         Ok(out)
     }
+}
+
+/// Whether a command can move a servo or write something.
+const fn acts(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Mov { dst: Dest::Com, .. } | Command::Version | Command::Acknowledge { .. }
+    )
 }
 
 fn all(servos: &[IcsNumber], target: ServoTarget) -> ServoMap<ServoTarget> {

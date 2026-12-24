@@ -12,15 +12,15 @@ use serialport::{SerialPort, TTYPort};
 use std::io::{Read, Write};
 use std::thread;
 
-// The first call of a client spends up to three quarters on its probe, so leave room
-// for a loaded machine.
-const TIMEOUT: Duration = Duration::from_millis(2000);
+const TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Serve `script`: read exactly the expected bytes, then write the answer.
 fn board(script: Vec<(Vec<u8>, Vec<u8>)>) -> (String, TTYPort, thread::JoinHandle<()>) {
     let (mut master, slave) = TTYPort::pair().unwrap();
     master.set_timeout(Duration::from_secs(5)).unwrap();
     let path = slave.name().unwrap();
+    // The caller keeps the slave open: without any open slave the board thread's
+    // read fails before the client has opened the port.
     let handle = thread::spawn(move || {
         for (expect, answer) in script {
             let mut got = vec![0; expect.len()];
@@ -52,11 +52,11 @@ fn rcb4_over_a_pty_at_8e1() {
     // The new client probes first, then asks.
     let ask = (vec![0x03, 0xFD, 0x00], rcb4_version());
     let (path, slave, handle) = board(vec![ask.clone(), ask]);
-    drop(slave);
     let mut client = Rcb4::open(&path, BaudRate::B115200, TIMEOUT).unwrap();
     assert_eq!(client.version().unwrap(), vec![0x20; 32]);
     drop(client);
     handle.join().unwrap();
+    drop(slave);
 }
 
 #[test]
@@ -64,11 +64,11 @@ fn rcb3_over_a_pty_at_8n1() {
     let hand = (vec![0x0D], vec![0x0D]);
     let version = (vec![0xFF, 0xFF], rcb3_version());
     let (path, slave, handle) = board(vec![hand.clone(), version.clone(), hand, version]);
-    drop(slave);
     let mut client = Rcb3::open(&path, TIMEOUT).unwrap();
     assert_eq!(client.version().unwrap(), [0x41; 64]);
     drop(client);
     handle.join().unwrap();
+    drop(slave);
 }
 
 #[test]

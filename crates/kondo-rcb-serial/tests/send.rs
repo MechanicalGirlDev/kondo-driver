@@ -124,60 +124,44 @@ fn rcb3_stop_and_free_need_no_handshake_answer() {
     assert!(board.is_desynchronized());
 }
 
+// fw p.9: the board gives a command up when its bytes pause. The model below frames
+// what was written by the pauses between the write times (8 ms stands in for 150 us)
+// and accepts a frame with the right size byte and checksum. Host load can only make
+// the pauses longer.
+#[test]
+fn free_reaches_a_board_that_holds_half_a_command() {
+    let (port, log) = FakePort::new(vec![]);
+    let settings = port.settings();
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
+    // An interrupted write: eight bytes of the 13 byte command, just now.
+    let half = Instant::now();
+    let _ = board.send_free(&[ics(0), ics(2)]).unwrap();
+    let mut times = vec![half];
+    times.extend(settings.lock().unwrap().written_at.clone());
+    let mut writes = vec![FREE[..8].to_vec()];
+    writes.extend(log.lock().unwrap().clone());
+    let mut frames = vec![writes[0].clone()];
+    for i in 1..writes.len() {
+        if times[i] - times[i - 1] < Duration::from_millis(8) {
+            frames.last_mut().unwrap().extend_from_slice(&writes[i]);
+        } else {
+            frames.push(writes[i].clone());
+        }
+    }
+    let accepted: Vec<_> = frames
+        .iter()
+        .filter(|f| usize::from(f[0]) == f.len() && summed((*f).clone()) == **f)
+        .collect();
+    assert_eq!(accepted, [&FREE.to_vec(); 3]);
+}
+
 #[cfg(target_os = "linux")]
 mod pty {
     use super::*;
     use serialport::{SerialPort, TTYPort};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::sync::mpsc;
     use std::thread;
-
-    /// Frames the model accepted (size and checksum right) until `quit`.
-    fn model(mut master: TTYPort, quit: mpsc::Receiver<()>) -> thread::JoinHandle<Vec<Vec<u8>>> {
-        master.set_timeout(Duration::from_millis(8)).unwrap();
-        thread::spawn(move || {
-            let mut accepted = Vec::new();
-            let mut frame = Vec::new();
-            loop {
-                let mut buf = [0u8; 256];
-                match master.read(&mut buf) {
-                    Ok(n) => frame.extend_from_slice(&buf[..n]),
-                    Err(_) => {
-                        if frame.len() >= 3
-                            && usize::from(frame[0]) == frame.len()
-                            && summed(frame.clone()) == frame
-                        {
-                            accepted.push(frame.clone());
-                        }
-                        frame.clear();
-                        if quit.try_recv().is_ok() {
-                            return accepted;
-                        }
-                    }
-                }
-            }
-        })
-    }
-
-    #[test]
-    fn free_reaches_a_board_that_holds_half_a_command() {
-        let (master, slave) = TTYPort::pair().unwrap();
-        let path = slave.name().unwrap();
-        let (quit, on_quit) = mpsc::channel();
-        let handle = model(master, on_quit);
-        // An interrupted write: eight bytes of a 13 byte command.
-        let mut broken = serialport::new(&path, 115_200).open().unwrap();
-        broken.write_all(&FREE[..8]).unwrap();
-        drop(broken);
-        let mut board = Rcb4::open(&path, BaudRate::B115200, Duration::from_millis(200)).unwrap();
-        let _ = board.send_free(&[ics(0), ics(2)]).unwrap();
-        thread::sleep(Duration::from_millis(100));
-        quit.send(()).unwrap();
-        let accepted = handle.join().unwrap();
-        assert!(!accepted.is_empty(), "no FREE got through");
-        assert!(accepted.iter().all(|f| f[..] == FREE), "{accepted:02X?}");
-        drop(slave);
-    }
 
     #[test]
     fn a_line_nobody_reads_cannot_block_the_send() {

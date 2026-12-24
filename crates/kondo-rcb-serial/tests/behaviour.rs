@@ -325,7 +325,10 @@ fn the_notification_queue_drops_the_oldest() {
 fn endless_notifications_instead_of_a_reply_are_busy() {
     let notes: Vec<u8> = (0..40).flat_map(note).collect();
     let (mut board, _) = hand(&[], vec![handshake(), vec![data(&notes), data(&[0x06])]]);
-    assert!(matches!(board.stop(PortSet::ALL), Err(Error::Busy)));
+    assert!(matches!(
+        board.stop(PortSet::ALL),
+        Err(Error::ResultUnknown(e)) if matches!(*e, Error::Busy)
+    ));
     assert!(board.is_desynchronized());
 }
 

@@ -206,6 +206,46 @@ fn check_flag(cli: &Cli) -> Result<()> {
 pub fn run(cli: &Cli) -> Result<()> {
     check_arguments(cli)?;
     check_flag(cli)?;
+    let result = run_on_port(cli);
+    if let (Err(e), Some(name)) = (&result, waits_for_the_board(&cli.command)) {
+        eprintln!("{}", hint(name, e));
+    }
+    result
+}
+
+/// FREE and stop commands that wait for the board, which have a way that does not.
+const fn waits_for_the_board(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Rcb4 {
+            command: Rcb4Commands::Free {
+                no_reply: false, ..
+            },
+            ..
+        }
+        | Commands::Rcb3(Rcb3Commands::Free {
+            no_reply: false, ..
+        }) => Some("FREE"),
+        Commands::Rcb4 {
+            command: Rcb4Commands::Suspend { no_reply: false },
+            ..
+        }
+        | Commands::Rcb3(Rcb3Commands::Stop {
+            no_reply: false, ..
+        }) => Some("stop"),
+        _ => None,
+    }
+}
+
+fn hint(name: &str, error: &Error) -> String {
+    let what = if matches!(error, Error::ResultUnknown(_) | Error::Nak) {
+        "was sent but not acknowledged"
+    } else {
+        "was NOT sent"
+    };
+    format!("{name} {what}; --no-reply sends it without waiting for the board")
+}
+
+fn run_on_port(cli: &Cli) -> Result<()> {
     let timeout = Duration::from_millis(cli.timeout);
     match &cli.command {
         Commands::Identify => match identify(&cli.port, timeout)? {
