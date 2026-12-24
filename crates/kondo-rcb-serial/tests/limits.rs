@@ -415,3 +415,20 @@ fn a_notification_is_not_taken_for_a_long_reply() {
     assert_eq!(got, Some(expected));
     assert_eq!(board.poll_notifications().unwrap().len(), 1);
 }
+
+// Item 2: the reply FE FE (step 254) and the note behind it also read as "a
+// notification, then ...". Two readings are an error, never a guess.
+#[test]
+fn a_reply_that_is_also_a_notification_is_not_guessed() {
+    // FE FE + 7 zero bytes + (FE+FE) & 7F = 7C is a valid analog notification whose
+    // third byte starts another notification.
+    let line = [0xFE, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0x79, 0x01, 0x01];
+    let (mut board, _, _) = hand(vec![vec![data(&[0x0D])], vec![data(&line)]], 500);
+    board.assume_synchronized();
+    let got = board.execute(&C3::GetScenarioStep {
+        scenario: 0,
+        step: 0,
+    });
+    assert!(matches!(got, Err(Error::Stray)), "{got:?}");
+    assert!(board.is_desynchronized());
+}

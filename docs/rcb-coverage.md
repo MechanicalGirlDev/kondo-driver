@@ -262,6 +262,6 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 | 24 | r3 p.18 | Motion tag name encoding | raw 32 bytes |
 | 25 | r3 p.37 | P1, P2, N1, N2 meaning | raw words |
 | 26 | prog p.4-6, fw p.11, p.16 | Which RAM a raw write can use to move something | only PIO and timers 0-2 (0x38-0x41) are free; A/D references, timer 3 (row 2), jump table (0x357-0x456), variables and the rest need confirmation |
-| 27 | r3 p.15-17, p.20-42 | Data replies can start with `FD`-`FF` like a notification | by the expected length: a notification is one only if more follows within 20 ms (at most a quarter of the timeout) and its own checksum fits; #23 is the exception: its first byte (supply, high byte) is taken to be below `FD` |
+| 27 | r3 p.15-17, p.20-42 | Data replies can start with `FD`-`FF` like a notification | by the expected length: a notification is one only if more follows within 20 ms (at most a quarter of the timeout) and its own checksum fits; #23 is the exception: its first byte (supply, high byte) is taken to be below `FD`. If both "reply, then a notification" and "a notification first" fit (#15 answering 254), the call fails (`Stray`) |
 | 28 | cmd p.13-14 | JUMP, CALL and RETURN move the program counter | need confirmation; `play_motion` builds its own CALL from a motion number |
 | 29 | fw p.16-19 | Holding by sending the measured value | refused with ICS output off (system bit 0; that the value is then not refreshed is assumed) and with a mixing gain other than 0 (the output is shifted by it) |
