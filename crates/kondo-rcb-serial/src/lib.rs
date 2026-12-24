@@ -2,7 +2,8 @@
 //!
 //! Every failure of an exchange (timeout, bad frame, I/O error) latches the client as
 //! desynchronised, because neither protocol lets a late reply be told apart from the
-//! next one in all cases. Call `recover` before the next request.
+//! next one in all cases. Call `recover` before the next request. FREE and stopping
+//! have `send_*` methods that need neither a reply nor recovery.
 //!
 //! An ACK only says that the board accepted a frame.
 

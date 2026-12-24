@@ -17,7 +17,8 @@ Golden column: **printed** = the document prints these bytes; **derived** = byte
 written out by hand from the field diagram, checksum added by hand. Tests are in
 `crates/kondo-rcb/tests` (`g4` = `golden_rcb4.rs`, `g3` = `golden_rcb3.rs`,
 `b` = `boundaries.rs`, `v` = `vectors.rs`) and `crates/kondo-rcb-serial/tests`
-(`t` = `transaction.rs`).
+(`t` = `transaction.rs`, `beh` = `behaviour.rs`, `send` = `send.rs`, `cli` =
+`cli_board.rs`).
 
 ## RCB-4 commands
 
@@ -42,7 +43,7 @@ Functions are variants of `rcb4::Command`, sent with `Rcb4::execute` or
 | 14 | 0D | RETURN | `Return` | g4 `jump_call_return` | derived | project frame |
 | 15 | 0E | ICS exchange, **"must not be used"** | `IcsExchangeForbidden` (needs confirmation; no client method) | g4 `ics_exchange`, b | derived | |
 | 16 | 0F | Single servo | `SingleServo`; `Rcb4::set_servo` | g4 `single_servo`, v | derived | Rcb4BaseLib |
-| 17-19 | 10 | Constant frame servos | `ConstFrameServo`; `set_servos`, `free`, `hold` | g4 `const_frame_servo`, v, t | derived | Rcb4BaseLib, 38 project frames |
+| 17-19 | 10 | Constant frame servos | `ConstFrameServo`; `set_servos`, `free`, `hold_measured`, `send_free` | g4 `const_frame_servo`, v, t, send | derived | Rcb4BaseLib; synthetic frames (`project_shapes.hex`) only check decoding, they are no outside source |
 | 20-22 | 11 | Individual frame servos | `IndividualFrameServo` | g4 `individual_frame_servo` | derived | |
 | 23-25 | 12 | Stretch / speed | `SetServoParam`; `set_servo_param` | g4 `stretch_and_speed`, v | derived | Rcb4BaseLib |
 | 26 | FD | Version | `Version`; `version` | g4 `version_and_acknowledge`, t | derived | |
@@ -64,6 +65,7 @@ Functions are variants of `rcb4::Command`, sent with `Rcb4::execute` or
 | fw 16-17 | Measured and output positions of many servos | `BlockTable::next_read`, `ServoReading`; `block_table`, `read_positions` | t `rcb4_positions_are_read_from_the_assignment_table` |
 | prog 7-27 | ROM layout: motions, startup, main loop, servo and A/D images, title | `rom::Layout`, `rom` constants | b |
 | prog 28 | Motion call: suspend, reset counter, CALL, resume | `rom::suspend`, `resume`, `Layout::play_motion`; `play_motion` | b, t `rcb4_motion_call_sequence` |
+| cmd 4-5, fw 5-6 | Stop the ROM program without reading (`AND` of RAM 0x0000 with `F5`) | `rom::stop_rom_program`; `send_stop_rom_program` | send |
 
 The ROM layout is addresses only: there is no parser or writer of motion data.
 
@@ -71,8 +73,8 @@ The ROM layout is addresses only: there is no parser or writer of motion data.
 
 Variants of `rcb3::Command` (table r3 p.6-7), sent with `Rcb3::execute` or
 `execute_confirmed`. All goldens are **derived** (r3 prints layouts, not frames)
-and in g3. No source outside the documents checks RCB-3 bytes, except that nop's
-C# experiment framed #7 and #22 the same way.
+and in g3. No source outside the documents checks RCB-3 bytes. nop's C#
+experiment frames #7 and #22 the same way, but is marked unchecked there.
 
 | No. | Code | r3 page | Function | Test (g3) |
 | --- | --- | --- | --- | --- |
@@ -131,7 +133,7 @@ C# experiment framed #7 and #22 the same way.
 | --- | --- | --- | --- |
 | 8 | Handshake `0D` | `HANDSHAKE`; the client | t `rcb3_command_is_not_sent_without_the_handshake_answer` |
 | 9 | Options byte: ACK, EEPROM, force | `Options` | g3, b `rcb3_hazards_and_ranges` |
-| 10-12 | Motion parameters and mixing byte | `Param`, `Mix` | b `rcb3_parameter_values_of_p10_to_p12`, `rcb3_every_parameter_word_has_one_meaning` |
+| 10-12 | Motion parameters and mixing byte | `Param`, `Mix` | b `rcb3_parameter_values_of_p10_to_p12`, `rcb3_parameter_ranges`, unit test `every_parameter_word_has_one_meaning` |
 | 13-42 | Reply layouts | `Reply`, `ReplyKind` | g3 `every_reply_layout` |
 | 15-17 | Frames the board sends by itself (FE, FF, FD) | `notify::Notification`; `poll_notifications` | g3 `notifications_p15_p16_p17`, `notification_checksum_has_bit_7_cleared`, t |
 | 33 | Low speed serial frame from a receiver | `lowspeed::ReceiverFrame` | g3 `low_speed_serial_p33` |
@@ -159,17 +161,20 @@ supply.
 
 ## Identification when the two USB ports may be swapped
 
-`identify` sends `03 FD 00` (RCB-4 version, 8E1) and only without a valid reply
-`0D` (8N1), then `FF FF` only if `0D` came back. None of these writes anything.
-The following is reasoning from UART framing, **not** documented by Kondo, and
-must be measured:
+`identify` makes four probes, each a quarter of its timeout: `03 FD 00` (RCB-4
+version, 8E1 at 115200), then `0D` (8N1) with `FF FF` only if `0D` came back, then
+`03 FD 00` at 625000 and 1250000. None of these writes anything. The CLI runs it
+before an RCB-3 command that acts; an RCB-4 command needs the version reply first
+and never sends `0D`. The following is reasoning from UART framing, **not**
+documented by Kondo, and must be measured:
 
 | Sent | Received by | Expected |
 | --- | --- | --- |
 | `03 FD 00` 8E1 | RCB-3 (8N1) | Same data bits; the parity bit sits where the stop bit is expected, so `03` and `00` (parity 0) are framing errors. No byte is `0D`, so an idle board ignores them. What it does on framing errors is not documented. |
 | `0D` 8N1 | RCB-4 (8E1) | `0D` has three ones, so the idle line reads as a correct parity bit: a clean size byte of 13. The rest never comes; the 150 us timeout (fw p.9) should drop it. |
 | `03 FD 00` | RCB-3 that already took a `0D` and waits for a command | Not documented. `FD` is command #8 (54 bytes), so power cycle if unsure. |
-| either | RCB-4 set to 625000 or 1250000 | Not identified; it sees noise. |
+| `0D`, `FF FF` | RCB-4 set to 625000 or 1250000 | Noise to it, dropped by size, checksum or the 150 us timeout; its own baud rate is probed afterwards. |
+| `03 FD 00` at 625000 or 1250000 | RCB-3 | Not documented. These come last, when no RCB-3 answered. |
 
 ## Which late replies can be told apart
 
@@ -183,8 +188,36 @@ must be measured:
 | RCB-3 notifications | by their first byte, except before replies that may start `FD`-`FF` | queued |
 
 Every timeout or bad frame latches the client until `recover` succeeds. A NAK does
-not. `recover` assumes a reply is at most two read timeouts late; use a timeout
-well above the board's response time.
+not. A new client drains and probes before its first exchange, because the latch
+of an earlier client on the same port is lost; bytes waiting before a request, or
+left after a reply, cause the same or an error. Not detectable:
+
+- a reply that arrives later than one timeout of silence (a quarter of it for the
+  probe inside a first call), then reads like the next one of its kind;
+- a second copy of a reply that arrives after the next request has gone out and
+  before its own reply;
+- on the RCB-3, a second ACK in the place of any later ACK in that window.
+
+## Deadlines
+
+`timeout` is the total for one call, however the bytes arrive; calls that exchange
+several frames (`read_positions`, `hold_measured`, `play_motion`) share it.
+`recover` takes at most four. Writes are bounded by the same deadline and are not
+flushed, because a flush waits without bound.
+
+## FREE and stopping when nothing comes back
+
+`send_free`, `send_stop_rom_program`, `send_stop_and_free` (RCB-3: `send_stop`)
+read nothing, work in the desynchronised state, and report `Sent`: **sent, not
+acknowledged**. Each frame goes out three times; queued output is discarded first.
+
+| Board | Half a command from an interrupted write | Evidence |
+| --- | --- | --- |
+| RCB-4 | A command ends when 150 us pass between bytes (fw p.9, text and flow chart: after the timeout the checksum is tested, then NAK or execution, then reception starts again). A 20 ms pause before each frame covers that and 128 bytes (12 ms at 115200) still in a USB adapter. | send `free_reaches_a_board_that_holds_half_a_command`: a model that frames on a pause; a PTY cannot resolve 150 us |
+| RCB-3 | **No timeout is documented** (p.8). The waiting command takes the first bytes; it may then execute with them as its data. Three copies of at least 55 bytes exceed the longest command (54), so a later copy starts clean. | reasoning only; measure |
+
+FREE needs ICS output on (system register bit 0); neither path changes it. A
+running ROM program or motion can overwrite FREE: stop first.
 
 ## Contradictions and interpretation
 
@@ -199,7 +232,7 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 | 5 | fw p.15 | Example byte `BD` explained as "C=0, Z=0" | follow the bit diagram (zero condition is 1) |
 | 6 | cmd p.16 | Frame period example "1.5 ms x 100 = 1500 ms" | frame = 10-25 ms from the system register |
 | 7 | cmd p.16 | Position range printed `0000h-FFFFh` next to 3500-11500 | 3500-11500, else an error |
-| 8 | fw p.17, Rcb4BaseLib | FREE `8000`; HOLD `7FFF` only in the library, while fw uses output register `7FFF` for FREE | as the library; **do not rely on HOLD before measuring** |
+| 8 | fw p.17, Rcb4BaseLib | FREE `8000`; `7FFF` is HOLD in the library, FREE (+32767) in fw | needs `HoldMayFree`; holding is `hold_measured`; `output_is_free` is `8000` only; FREE and `7FFF` only with 1 frame |
 | 9 | cmd p.5-11 | Logic/arithmetic replies show result data even for non-COM destinations | accept data or ACK |
 | 10 | cmd p.3 | A one byte reply `15` equals NAK | `read_ram` reads two bytes |
 | 11 | fw p.11 vs Rcb4BaseLib | Voltage scale 25 or 24.5 | 25 / 1024, reference added back |
@@ -217,3 +250,5 @@ Every row is a choice made here that the documents do not settle. Measure or ask
 | 23 | r3 p.33 | "7 byte" but eight drawn; "6 bit" in 7 bit fields | 8 bytes, 7 bits |
 | 24 | r3 p.18 | Motion tag name encoding | raw 32 bytes |
 | 25 | r3 p.37 | P1, P2, N1, N2 meaning | raw words |
+| 26 | prog p.4-6, fw p.11 | Which RAM a raw write can use to move something | only PIO and timers (0x38-0x43) are free; A/D references, jump table (0x357-0x456), variables and the rest need confirmation |
+| 27 | r3 p.15-17, p.20-42 | Data replies can start with `FD`-`FF` like a notification | by the expected length: a notification is one only if more follows within 20 ms (at most a quarter of the timeout) and its own checksum fits |

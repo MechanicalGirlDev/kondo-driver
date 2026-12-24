@@ -143,21 +143,7 @@ const fn baud_rate(baud: Baud) -> BaudRate {
     }
 }
 
-/// Whether an RCB-4 command moves, frees or writes and waits for the board.
-const fn acts_rcb4(command: &Rcb4Commands) -> bool {
-    !matches!(
-        command,
-        Rcb4Commands::Version
-            | Rcb4Commands::Ping
-            | Rcb4Commands::Voltage
-            | Rcb4Commands::System
-            | Rcb4Commands::Positions { .. }
-            | Rcb4Commands::ReadRam { .. }
-            | Rcb4Commands::Free { no_reply: true, .. }
-            | Rcb4Commands::Suspend { no_reply: true }
-    )
-}
-
+/// Whether an RCB-3 command moves, frees or writes and waits for the board.
 const fn acts_rcb3(command: &Rcb3Commands) -> bool {
     !matches!(
         command,
@@ -228,10 +214,8 @@ pub fn run(cli: &Cli) -> Result<()> {
         },
         Commands::Rcb4 { baud, command } => {
             let mut board = Rcb4::open(&cli.port, baud_rate(*baud), timeout)?;
-            if acts_rcb4(command) {
-                // Read only, and without the RCB-3 handshake byte.
-                let _ = board.version()?;
-            }
+            // The client probes with the RCB-4 version request before its first frame,
+            // never with the RCB-3 handshake: no RCB-4, nothing sent that acts.
             rcb4(&mut board, command, cli.allow_persistent_write)?;
         }
         Commands::Rcb3(command) => {
@@ -426,4 +410,16 @@ fn rcb3(board: &mut Rcb3, command: &Rcb3Commands, allowed: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baud_names_map_to_their_rates() {
+        assert_eq!(baud_rate(Baud::B115200).bps(), 115_200);
+        assert_eq!(baud_rate(Baud::B625000).bps(), 625_000);
+        assert_eq!(baud_rate(Baud::B1250000).bps(), 1_250_000);
+    }
 }

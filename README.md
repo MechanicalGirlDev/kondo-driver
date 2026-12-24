@@ -39,7 +39,8 @@ in the adapter's own `main.yaml`: input `replay`/`buffer` and output
 RCB-4 uses 8E1 (115200, 625000 or 1250000 baud), RCB-3 115200 8N1. An ACK only
 says that a board accepted a frame, not that a servo moved or went limp. ROM,
 EEPROM, home position, servo setting and board state writes need an explicit
-confirmation in the API and `--allow-persistent-write` in the CLI. Neither
+confirmation in the API and `--allow-persistent-write` in the CLI. When replies
+do not come back, `free --no-reply` still sends FREE: sent, not acknowledged. Neither
 protocol has been run against a board by these crates; see
 [the coverage table](docs/rcb-coverage.md) for what rests on interpretation.
 
@@ -47,6 +48,7 @@ protocol has been run against a board by these crates; see
 kondo-rcb-cli --port /dev/ttyUSB0 identify
 kondo-rcb-cli --port /dev/ttyUSB0 rcb4 voltage
 kondo-rcb-cli --port /dev/ttyUSB1 rcb3 version
+kondo-rcb-cli --port /dev/ttyUSB0 rcb4 free --no-reply --stop-rom 0 2
 ```
 
 ## Build and test

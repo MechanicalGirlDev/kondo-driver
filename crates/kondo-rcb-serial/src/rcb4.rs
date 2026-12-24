@@ -49,35 +49,27 @@ impl Rcb4 {
     /// Nothing is sent here, so that the `send_*` methods work on a board that does
     /// not answer. The first other call drains the line and probes it first.
     pub fn open(path: &str, baud: BaudRate, timeout: Duration) -> Result<Self> {
-        Ok(Self::with_link(Link::open(
-            path,
-            baud.bps(),
-            Parity::Even,
-            timeout,
-        )?))
+        let port = Link::device(path, baud.bps(), timeout)?;
+        Self::adopt(port, baud, timeout)
     }
 
-    /// Wrap an open port (tests), set to 115200 8E1 and treated like a new one.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    #[allow(clippy::expect_used)]
-    pub fn from_port(port: Box<dyn serialport::SerialPort>) -> Self {
-        let link = Link::with_port(
-            port,
-            BaudRate::B115200.bps(),
-            Parity::Even,
-            Duration::from_secs(1),
-        )
-        .expect("the test port accepts its settings");
-        Self::with_link(link)
-    }
-
-    const fn with_link(link: Link) -> Self {
-        Self {
-            link,
+    /// The line settings of this board, for a new client.
+    fn adopt(
+        port: Box<dyn serialport::SerialPort>,
+        baud: BaudRate,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Ok(Self {
+            link: Link::with_port(port, baud.bps(), Parity::Even, timeout)?,
             failed: None,
             fresh: true,
-        }
+        })
+    }
+
+    /// Wrap an open port (tests): set up and treated like a newly opened one.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_port(port: Box<dyn serialport::SerialPort>, baud: BaudRate) -> Result<Self> {
+        Self::adopt(port, baud, Duration::from_secs(1))
     }
 
     /// Skip the probe of a new client. Only for a line known to carry nothing old.

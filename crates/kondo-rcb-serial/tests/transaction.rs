@@ -8,6 +8,7 @@ use kondo_rcb::rcb4::rom::Layout;
 use kondo_rcb::rcb4::{Command, IcsNumber, RomAddr, ServoMap, ServoParam};
 use kondo_rcb::{HoldMayFree, PersistentWrite};
 use kondo_rcb_serial::fake::{FakePort, Log, Step};
+use kondo_rcb_serial::rcb4::BaudRate;
 use kondo_rcb_serial::{Error, Rcb3, Rcb4};
 
 fn data(b: &[u8]) -> Step {
@@ -28,14 +29,14 @@ fn ack(command: u8) -> Step {
 
 fn rcb4(script: Vec<Vec<Step>>) -> (Rcb4, Log) {
     let (port, log) = FakePort::new(script);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.assume_synchronized();
     (board, log)
 }
 
 fn rcb3(script: Vec<Vec<Step>>) -> (Rcb3, Log) {
     let (port, log) = FakePort::new(script);
-    let mut board = Rcb3::from_port(Box::new(port));
+    let mut board = Rcb3::from_port(Box::new(port)).unwrap();
     board.assume_synchronized();
     (board, log)
 }
@@ -119,7 +120,7 @@ fn rcb4_stale_input_is_drained_and_probed_before_a_request() {
     let (mut port, log) =
         FakePort::new(vec![vec![data(&frame(0xFD, &[0x41; 32]))], vec![ack(0xFE)]]);
     port.preload(&frame(0xFE, &[0x15]));
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.assume_synchronized();
     board.ping().unwrap();
     assert_eq!(written(&log)[0], vec![0x03, 0xFD, 0x00]);
@@ -327,7 +328,7 @@ fn rcb3_notifications_between_replies_are_kept() {
     ]);
     let mut port = port;
     port.preload(&note);
-    let mut board = Rcb3::from_port(Box::new(port));
+    let mut board = Rcb3::from_port(Box::new(port)).unwrap();
     board.assume_synchronized();
     board.stop(PortSet::ALL).unwrap();
     let got = board.poll_notifications().unwrap();

@@ -7,7 +7,7 @@
 //! `0x0D`, waits for `0x0D`, then sends the command (p.8). 16 bit values are high
 //! byte first. The documents never define the checksum; it is taken as the low byte
 //! of the sum of all preceding bytes of the frame, command byte included (nop's C#
-//! experiment sent it so to a real board).
+//! experiment frames it so, marked unchecked there).
 
 mod command;
 mod param;

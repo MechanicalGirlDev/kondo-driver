@@ -49,10 +49,11 @@ fn configure(port: &mut dyn SerialPort, baud: u32, parity: Parity) -> Result<()>
 }
 
 impl Link {
-    pub(crate) fn open(path: &str, baud: u32, parity: Parity, timeout: Duration) -> Result<Self> {
-        let timeout = nonzero(timeout)?;
-        let port = serialport::new(path, baud).timeout(timeout).open()?;
-        Self::with_port(port, baud, parity, timeout)
+    /// Open the device; [`Self::with_port`] sets the line.
+    pub(crate) fn device(path: &str, baud: u32, timeout: Duration) -> Result<Box<dyn SerialPort>> {
+        Ok(serialport::new(path, baud)
+            .timeout(nonzero(timeout)?)
+            .open()?)
     }
 
     pub(crate) fn with_port(
@@ -61,6 +62,7 @@ impl Link {
         parity: Parity,
         timeout: Duration,
     ) -> Result<Self> {
+        let timeout = nonzero(timeout)?;
         configure(port.as_mut(), baud, parity)?;
         Ok(Self {
             port,

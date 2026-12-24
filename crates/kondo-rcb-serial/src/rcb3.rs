@@ -45,31 +45,24 @@ impl Rcb3 {
     /// Nothing is sent here. The first call that expects an answer drains the line
     /// and probes it first.
     pub fn open(path: &str, timeout: Duration) -> Result<Self> {
-        Ok(Self::with_link(Link::open(
-            path,
-            BAUD,
-            Parity::None,
-            timeout,
-        )?))
+        let port = Link::device(path, BAUD, timeout)?;
+        Self::adopt(port, timeout)
     }
 
-    /// Wrap an open port (tests), set to 115200 8N1 and treated like a new one.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    #[allow(clippy::expect_used)]
-    pub fn from_port(port: Box<dyn serialport::SerialPort>) -> Self {
-        let link = Link::with_port(port, BAUD, Parity::None, Duration::from_secs(1))
-            .expect("the test port accepts its settings");
-        Self::with_link(link)
-    }
-
-    fn with_link(link: Link) -> Self {
-        Self {
-            link,
+    /// The line settings of this board, for a new client.
+    fn adopt(port: Box<dyn serialport::SerialPort>, timeout: Duration) -> Result<Self> {
+        Ok(Self {
+            link: Link::with_port(port, BAUD, Parity::None, timeout)?,
             failed: false,
             fresh: true,
             notifications: VecDeque::new(),
-        }
+        })
+    }
+
+    /// Wrap an open port (tests): set up and treated like a newly opened one.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_port(port: Box<dyn serialport::SerialPort>) -> Result<Self> {
+        Self::adopt(port, Duration::from_secs(1))
     }
 
     /// Skip the probe of a new client. Only for a line known to carry nothing old.

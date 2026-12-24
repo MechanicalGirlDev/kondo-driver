@@ -10,6 +10,7 @@ use core::time::Duration;
 use kondo_rcb::rcb3::{Port, PortSet};
 use kondo_rcb::rcb4::IcsNumber;
 use kondo_rcb_serial::fake::{FakePort, Step};
+use kondo_rcb_serial::rcb4::BaudRate;
 use kondo_rcb_serial::{Error, REPEATS, Rcb3, Rcb4};
 use std::time::Instant;
 
@@ -32,7 +33,7 @@ fn summed(mut f: Vec<u8>) -> Vec<u8> {
 #[test]
 fn free_is_sent_to_a_board_that_never_answers() {
     let (port, log) = FakePort::new(vec![]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.set_timeout(Duration::from_millis(100));
     assert!(board.ping().is_err());
     assert!(board.is_desynchronized());
@@ -52,7 +53,7 @@ fn free_is_sent_to_a_board_that_never_answers() {
 #[test]
 fn a_healthy_link_needs_recovery_after_the_send_only_path() {
     let (port, log) = FakePort::new(vec![]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     let _ = board.send_stop_and_free(&[ics(0), ics(2)]).unwrap();
     let pair = [STOP_ROM.to_vec(), FREE.to_vec()];
     assert_eq!(*log.lock().unwrap(), [&pair[..]; 3].concat());
@@ -64,7 +65,7 @@ fn a_healthy_link_needs_recovery_after_the_send_only_path() {
 #[test]
 fn replies_that_arrive_late_do_not_delay_free() {
     let (port, log) = FakePort::new(vec![vec![Step::Late(summed(vec![4, 0xFE, 6, 0]))]]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.set_timeout(Duration::from_millis(100));
     board.assume_synchronized();
     assert!(matches!(board.ping(), Err(Error::Timeout)));
@@ -76,7 +77,7 @@ fn replies_that_arrive_late_do_not_delay_free() {
 fn a_port_that_refuses_writes_is_an_error_not_a_hang() {
     let (port, _) = FakePort::new(vec![]);
     port.settings().lock().unwrap().broken = true;
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     let start = Instant::now();
     assert!(board.send_free(&[ics(0)]).is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -85,11 +86,11 @@ fn a_port_that_refuses_writes_is_an_error_not_a_hang() {
 #[test]
 fn an_empty_selection_is_an_error() {
     let (port, log) = FakePort::new(vec![]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     assert!(board.send_free(&[]).is_err());
     assert!(!board.is_desynchronized());
     let (port, _) = FakePort::new(vec![]);
-    let mut hand = Rcb3::from_port(Box::new(port));
+    let mut hand = Rcb3::from_port(Box::new(port)).unwrap();
     assert!(hand.send_free(PortSet::EMPTY).is_err());
     assert!(hand.send_stop(PortSet::EMPTY).is_err());
     assert!(log.lock().unwrap().is_empty());
@@ -98,7 +99,7 @@ fn an_empty_selection_is_an_error() {
 #[test]
 fn rcb3_stop_and_free_need_no_handshake_answer() {
     let (port, log) = FakePort::new(vec![]);
-    let mut board = Rcb3::from_port(Box::new(port));
+    let mut board = Rcb3::from_port(Box::new(port)).unwrap();
     board.set_timeout(Duration::from_millis(100));
     assert!(board.version().is_err());
     let before = log.lock().unwrap().len();
@@ -126,7 +127,6 @@ fn rcb3_stop_and_free_need_no_handshake_answer() {
 #[cfg(target_os = "linux")]
 mod pty {
     use super::*;
-    use kondo_rcb_serial::rcb4::BaudRate;
     use serialport::{SerialPort, TTYPort};
     use std::io::{Read, Write};
     use std::sync::mpsc;

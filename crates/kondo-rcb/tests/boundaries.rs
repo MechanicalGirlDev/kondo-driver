@@ -447,3 +447,19 @@ fn rcb3_hazards_and_ranges() {
     assert!(step(5, 0).encode(&mut buf).is_err());
     assert!(step(0, 200).encode(&mut buf).is_err());
 }
+
+#[test]
+fn rcb3_parameter_ranges() {
+    use rcb3::Angle;
+    assert!(Angle::new(0).is_err());
+    assert!(Angle::new(32768).is_err());
+    assert!(Angle::from_offset(16384).is_err());
+    assert_eq!(Angle::from_offset(16383).unwrap().raw(), 32767);
+    assert_eq!(Angle::from_offset(-16383).unwrap().raw(), 1);
+    assert!(Param::ServoSpeed(128).to_word().is_err());
+    assert!(Param::ServoStretch(128).to_word().is_err());
+    assert!(Param::Cycle(8).to_word().is_err());
+    assert!(Param::SetCompare(-1024).to_word().is_err());
+    assert!(Param::SetCompare(16384).to_word().is_err());
+    assert!(Param::ReceiverJump(4, 0).to_word().is_err());
+}

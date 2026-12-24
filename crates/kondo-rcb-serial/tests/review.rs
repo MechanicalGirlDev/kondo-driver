@@ -5,6 +5,7 @@
 use core::time::Duration;
 use kondo_rcb::rcb3::Command as C3;
 use kondo_rcb_serial::fake::{FakePort, Step};
+use kondo_rcb_serial::rcb4::BaudRate;
 use kondo_rcb_serial::{Rcb3, Rcb4};
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ fn a_dribbled_reply_cannot_stretch_one_call() {
         .flat_map(|b| [Step::Delay(Duration::from_millis(30)), Step::Data(vec![*b])])
         .collect();
     let (port, _) = FakePort::new(vec![vec![Step::Data(frame(0xFD, &[0x41; 32]))], steps]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.set_timeout(Duration::from_millis(100));
     let start = Instant::now();
     assert!(board.read_ram(0x0400, 128).is_err());
@@ -57,7 +58,7 @@ fn recover_ends_although_notifications_keep_coming() {
     )]]);
     let mut preloaded = port;
     preloaded.preload(&NOTE);
-    let mut board = Rcb3::from_port(Box::new(preloaded));
+    let mut board = Rcb3::from_port(Box::new(preloaded)).unwrap();
     board.set_timeout(Duration::from_millis(100));
     let start = Instant::now();
     assert!(board.recover().is_err());
@@ -94,7 +95,7 @@ fn replies_that_start_like_a_notification_are_replies() {
                 vec![Step::Data(vec![0x0D])],
                 vec![Step::Data(reply.clone())],
             ]);
-            let mut board = Rcb3::from_port(Box::new(port));
+            let mut board = Rcb3::from_port(Box::new(port)).unwrap();
             board.assume_synchronized();
             let got = board.execute(&command).unwrap();
             assert!(got.is_some(), "{command:?} {first:#X}");
@@ -107,7 +108,7 @@ fn replies_that_start_like_a_notification_are_replies() {
                 vec![Step::Data(vec![0x0D])],
                 vec![Step::Data(NOTE.to_vec()), Step::Data(reply)],
             ]);
-            let mut board = Rcb3::from_port(Box::new(port));
+            let mut board = Rcb3::from_port(Box::new(port)).unwrap();
             board.assume_synchronized();
             let behind = board.execute(&command).unwrap();
             assert_eq!(behind, got, "{command:?} {first:#X}");
@@ -128,7 +129,7 @@ fn a_new_client_does_not_take_the_late_reply_of_the_old_one() {
         vec![Step::Data(old), Step::Data(version)],
         vec![Step::Data(new)],
     ]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     assert_eq!(board.read_ram(0x3C, 2).unwrap(), vec![0x22, 0x22]);
 }
 
@@ -136,7 +137,7 @@ fn a_new_client_does_not_take_the_late_reply_of_the_old_one() {
 fn a_duplicated_reply_is_noticed() {
     let ack = frame(0xFE, &[0x06]);
     let (port, _) = FakePort::new(vec![vec![Step::Data(ack.clone()), Step::Data(ack)]]);
-    let mut board = Rcb4::from_port(Box::new(port));
+    let mut board = Rcb4::from_port(Box::new(port), BaudRate::B115200).unwrap();
     board.assume_synchronized();
     assert!(board.ping().is_err());
     assert!(board.is_desynchronized());
