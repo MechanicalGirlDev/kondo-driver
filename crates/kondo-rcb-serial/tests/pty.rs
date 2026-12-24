@@ -12,7 +12,9 @@ use serialport::{SerialPort, TTYPort};
 use std::io::{Read, Write};
 use std::thread;
 
-const TIMEOUT: Duration = Duration::from_millis(800);
+// The first call of a client spends up to three quarters on its probe, so leave room
+// for a loaded machine.
+const TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Serve `script`: read exactly the expected bytes, then write the answer.
 fn board(script: Vec<(Vec<u8>, Vec<u8>)>) -> (String, TTYPort, thread::JoinHandle<()>) {
