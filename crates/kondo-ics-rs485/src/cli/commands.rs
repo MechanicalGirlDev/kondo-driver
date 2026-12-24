@@ -4,7 +4,7 @@ use crate::cli::args::{
     EepromCommands, GenericCommands, IdCommands, PositionCommands, ReadCommands, WriteCommands,
 };
 use crate::error::{CliError, Result};
-use crate::serial::IcsTransaction;
+use crate::serial::{EepromWrite, IcsTransaction};
 use kondo_ics::{CurrentLimit, Eeprom, Position, ServoId, Speed, Stretch, Temperature};
 use std::fs;
 use std::io::{self, Write};
@@ -94,14 +94,18 @@ pub fn execute_position(
             println!("FREE state: current position = {}", current.value());
         }
 
-        PositionCommands::Get { id } => {
+        PositionCommands::Get { id, release_torque } => {
             let servo_id = ServoId::new(*id)?;
 
             if verbose {
                 eprintln!("Reading current position of servo {}...", id);
             }
 
-            let current = tx.get_position(servo_id)?;
+            let current = if *release_torque {
+                tx.read_position_by_releasing_torque(servo_id)?
+            } else {
+                tx.get_position(servo_id)?
+            };
             println!("Current position: {}", current.value());
         }
     }
@@ -324,7 +328,12 @@ pub fn execute_eeprom(tx: &mut IcsTransaction, cmd: &EepromCommands, verbose: bo
             }
         }
 
-        EepromCommands::Write { id, input } => {
+        EepromCommands::Write {
+            id,
+            input,
+            confirm_power_cycled,
+            allow_baud_rate_change,
+        } => {
             let servo_id = ServoId::new(*id)?;
 
             if verbose {
@@ -347,8 +356,16 @@ pub fn execute_eeprom(tx: &mut IcsTransaction, cmd: &EepromCommands, verbose: bo
                 eprintln!("Writing EEPROM to servo {}...", id);
             }
 
-            tx.write_eeprom(servo_id, &eeprom)?;
-            println!("EEPROM write complete");
+            let confirm = EepromWrite {
+                power_cycled_since_parameter_writes: *confirm_power_cycled,
+                change_baud_rate: *allow_baud_rate_change,
+            };
+            tx.write_eeprom(servo_id, &eeprom, confirm)?;
+            println!("EEPROM write acknowledged and read back from the servo's RAM");
+            println!(
+                "This does not show that the non-volatile memory changed: \
+                 power-cycle the servo and read the EEPROM again"
+            );
         }
 
         EepromCommands::Dump { id } => {

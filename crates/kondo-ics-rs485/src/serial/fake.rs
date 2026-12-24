@@ -23,11 +23,19 @@ use std::sync::Mutex;
 pub struct BusLog {
     /// Every byte the driver wrote, in order.
     pub written: Vec<u8>,
+    /// Longest timeout in force at any read.
+    pub longest_read_timeout: Duration,
 }
+
+/// Bytes that reach the receive buffer from a given time on.
+#[cfg(test)]
+pub(crate) type Late = Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>;
 
 /// See the module docs.
 #[derive(Debug)]
 pub struct FakePort {
+    #[cfg(test)]
+    late: Late,
     rx: RefCell<VecDeque<u8>>,
     replies: RefCell<VecDeque<Vec<u8>>>,
     log: Arc<Mutex<BusLog>>,
@@ -35,6 +43,7 @@ pub struct FakePort {
     /// Whether a consumed reply goes back on the end of the queue (see [`Self::repeating`]).
     repeat: bool,
     timeout: Duration,
+    baud_rate: u32,
 }
 
 impl FakePort {
@@ -57,12 +66,15 @@ impl FakePort {
     fn build(echo: bool, replies: Vec<Vec<u8>>, repeat: bool) -> (Self, Arc<Mutex<BusLog>>) {
         let log = Arc::new(Mutex::new(BusLog::default()));
         let port = Self {
+            #[cfg(test)]
+            late: Late::default(),
             rx: RefCell::new(VecDeque::new()),
             replies: RefCell::new(replies.into_iter().collect()),
             log: Arc::clone(&log),
             echo,
             repeat,
             timeout: Duration::from_millis(10),
+            baud_rate: 1_250_000,
         };
         (port, log)
     }
@@ -72,10 +84,45 @@ impl FakePort {
     pub fn preload(&mut self, bytes: &[u8]) {
         self.rx.borrow_mut().extend(bytes.iter().copied());
     }
+
+    /// A handle for bytes that arrive later, after the port has been handed away.
+    #[cfg(test)]
+    pub(crate) fn late(&self) -> Late {
+        Arc::clone(&self.late)
+    }
+
+    /// Move the late bytes whose time has come into the receive buffer.
+    fn arrive(&self) {
+        #[cfg(test)]
+        self.late
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(at, bytes)| {
+                let due = *at <= std::time::Instant::now() && !bytes.is_empty();
+                if due {
+                    self.rx.borrow_mut().extend(bytes.iter().copied());
+                }
+                !due
+            });
+    }
 }
 
 impl Read for FakePort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.longest_read_timeout = log.longest_read_timeout.max(self.timeout);
+        }
+        self.arrive();
+        #[cfg(test)]
+        {
+            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+            // What is left of an empty entry once it is due: a failing port.
+            if let Some(i) = late.iter().position(|(_, bytes)| bytes.is_empty()) {
+                let _ = late.remove(i);
+                return Err(io::Error::other("fake port failure"));
+            }
+        }
         let mut rx = self.rx.borrow_mut();
         if rx.is_empty() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "fake port is idle"));
@@ -95,6 +142,8 @@ impl Write for FakePort {
             .unwrap_or_else(|e| e.into_inner())
             .written
             .extend_from_slice(buf);
+        // What has arrived by now is ahead of anything this write brings.
+        self.arrive();
         let mut rx = self.rx.borrow_mut();
         if self.echo {
             rx.extend(buf.iter().copied());
@@ -121,7 +170,7 @@ impl SerialPort for FakePort {
         Some("fake".to_string())
     }
     fn baud_rate(&self) -> serialport::Result<u32> {
-        Ok(1_250_000)
+        Ok(self.baud_rate)
     }
     fn data_bits(&self) -> serialport::Result<DataBits> {
         Ok(DataBits::Eight)
@@ -138,7 +187,8 @@ impl SerialPort for FakePort {
     fn timeout(&self) -> Duration {
         self.timeout
     }
-    fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+    fn set_baud_rate(&mut self, baud_rate: u32) -> serialport::Result<()> {
+        self.baud_rate = baud_rate;
         Ok(())
     }
     fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> {
@@ -176,12 +226,14 @@ impl SerialPort for FakePort {
         Ok(false)
     }
     fn bytes_to_read(&self) -> serialport::Result<u32> {
+        self.arrive();
         Ok(self.rx.borrow().len() as u32)
     }
     fn bytes_to_write(&self) -> serialport::Result<u32> {
         Ok(0)
     }
     fn clear(&self, buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
+        self.arrive();
         if matches!(buffer_to_clear, ClearBuffer::Input | ClearBuffer::All) {
             self.rx.borrow_mut().clear();
         }

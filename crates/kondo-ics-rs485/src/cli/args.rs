@@ -94,10 +94,14 @@ pub enum PositionCommands {
         id: u8,
     },
 
-    /// Get current position
+    /// Get current position (ICS3.6 angle read; torque is not touched)
     Get {
         /// Servo ID (0-31)
         id: u8,
+
+        /// For ICS3.5 servos: read by sending FREE. THE SERVO GOES LIMP
+        #[arg(long)]
+        release_torque: bool,
     },
 }
 
@@ -237,6 +241,15 @@ pub enum EepromCommands {
         /// Input file
         #[arg(short, long)]
         input: String,
+
+        /// The servo was power-cycled since its last parameter write (required:
+        /// reading EEPROM returns RAM, so those values would become permanent)
+        #[arg(long)]
+        confirm_power_cycled: bool,
+
+        /// Allow the image to change the baud rate
+        #[arg(long)]
+        allow_baud_rate_change: bool,
     },
 
     /// Display EEPROM contents in human-readable format
