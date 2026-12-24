@@ -215,7 +215,7 @@ fn decode_read_current_keeps_the_direction_bit() {
     // 128 has bit7 set, which the wire never carries.
     assert!(matches!(
         decode_read_current_response(&[0x21, 0x03, 128]),
-        Err(Error::InvalidCurrent(128))
+        Err(Error::DecodeError)
     ));
 }
 
@@ -578,7 +578,8 @@ fn eeprom_round_trips_through_the_write_command() {
     assert_eq!(&buf[2..], eeprom.as_bytes());
 
     // The read reply has the same [R_CMD][SC][64 bytes] shape.
-    let mut rx = vec![0x45, 0x00];
+    // Read replies are 0b001iiiii (manual p.17).
+    let mut rx = vec![0x25, 0x00];
     rx.extend_from_slice(eeprom.as_bytes());
     let decoded = decode_read_eeprom_response(&rx).unwrap();
     assert_eq!(decoded, eeprom);

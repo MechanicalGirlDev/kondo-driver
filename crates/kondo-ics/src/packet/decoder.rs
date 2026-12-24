@@ -2,22 +2,60 @@
 
 #![allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
-use crate::command::extract_servo_id;
+use crate::command::{SubCommand, extract_servo_id};
 use crate::error::{Error, Result};
 use crate::types::{
     Current, CurrentLimit, Eeprom, Position, ServoId, Speed, Stretch, Temperature, nibble,
 };
 
-/// Extract the parameter byte from a single-parameter response ([R_CMD][SC][PARAM])
+/// Sub-command byte of the generic (virtual memory map) commands.
+const GENERIC: u8 = 0x7F;
+
+/// Top three bits of a reply header (manual v2.9 pp.13-22).
 ///
-/// Return `data[2]` after checking the length (at least 3 bytes).
-/// Common helper passed to each newtype's constructor.
-fn read_param_byte(data: &[u8]) -> Result<u8> {
-    if data.len() < 3 {
-        return Err(Error::InvalidDataLength {
-            expected: 3,
+/// The servo clears the MSB of the command it answers, except for ID commands.
+const POSITION_REPLY: u8 = 0b000;
+const READ_REPLY: u8 = 0b001;
+const WRITE_REPLY: u8 = 0b010;
+const ID_REPLY: u8 = 0b111;
+
+/// Refuse a frame whose header is not the reply this decoder is for. Without
+/// this an echoed command or a shifted byte decodes as a value.
+const fn check_header(header: u8, kind: u8) -> Result<()> {
+    if header >> 5 == kind {
+        Ok(())
+    } else {
+        Err(Error::DecodeError)
+    }
+}
+
+const fn check_len(data: &[u8], expected: usize) -> Result<()> {
+    if data.len() < expected {
+        Err(Error::InvalidDataLength {
+            expected,
             actual: data.len(),
-        });
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Every byte after the header is 7-bit (manual p.12).
+fn check_data(data: &[u8]) -> Result<()> {
+    if data.iter().any(|b| b & 0x80 != 0) {
+        Err(Error::DecodeError)
+    } else {
+        Ok(())
+    }
+}
+
+/// Parameter byte of a single-parameter reply ([R_CMD][SC][PARAM])
+fn read_param_byte(data: &[u8], kind: u8, sc: SubCommand) -> Result<u8> {
+    check_len(data, 3)?;
+    check_header(data[0], kind)?;
+    check_data(&data[1..3])?;
+    if data[1] != sc.as_u8() {
+        return Err(Error::DecodeError);
     }
     Ok(data[2])
 }
@@ -35,13 +73,13 @@ const fn join_angle(high: u8, low: u8) -> Result<u16> {
 /// Same frame as [`decode_position_response`], but any 14-bit value
 /// (0..=16383, manual p.14) is returned. A servo turned by hand while free can
 /// report an angle outside the range [`Position`] allows for commands.
+///
+/// The header must be `0b000iiiii`. The one documented exception, servo 0 at
+/// 115200 bps answering `0x80` (manual pp.13, 15), depends on the link speed and
+/// is left to the transport.
 pub fn decode_position_response_raw(data: &[u8]) -> Result<(ServoId, u16)> {
-    if data.len() < 3 {
-        return Err(Error::InvalidDataLength {
-            expected: 3,
-            actual: data.len(),
-        });
-    }
+    check_len(data, 3)?;
+    check_header(data[0], POSITION_REPLY)?;
 
     let id = ServoId::new(extract_servo_id(data[0]))?;
     Ok((id, join_angle(data[1], data[2])?))
@@ -51,29 +89,11 @@ pub fn decode_position_response_raw(data: &[u8]) -> Result<(ServoId, u16)> {
 ///
 /// # Structure
 /// - RX: [R_CMD][TCH_H][TCH_L]
-/// - R_CMD: 0b100XXXXX (MSB masked, command echo)
+/// - R_CMD: 0b000XXXXX (the command header with its MSB cleared)
 /// - TCH_H/TCH_L: current angle (split into 7-bit parts)
 pub fn decode_position_response(data: &[u8]) -> Result<(ServoId, Position)> {
-    if data.len() < 3 {
-        return Err(Error::InvalidDataLength {
-            expected: 3,
-            actual: data.len(),
-        });
-    }
-
-    let r_cmd = data[0];
-    let tch_h = data[1];
-    let tch_l = data[2];
-
-    // Extract the servo ID
-    let id_val = extract_servo_id(r_cmd);
-    let id = ServoId::new(id_val)?;
-
-    // Combine the position data in 7-bit parts
-    let position = (u16::from(tch_h) << 7) | u16::from(tch_l);
-    let pos = Position::new(position)?;
-
-    Ok((id, pos))
+    let (id, raw) = decode_position_response_raw(data)?;
+    Ok((id, Position::new(raw)?))
 }
 
 /// Decode a stretch read response
@@ -81,7 +101,7 @@ pub fn decode_position_response(data: &[u8]) -> Result<(ServoId, Position)> {
 /// # Structure
 /// - RX: [R_CMD][SC][STRC]
 pub fn decode_read_stretch_response(data: &[u8]) -> Result<Stretch> {
-    Stretch::new(read_param_byte(data)?)
+    Stretch::new(read_param_byte(data, READ_REPLY, SubCommand::Stretch)?)
 }
 
 /// Decode a speed read response
@@ -89,7 +109,7 @@ pub fn decode_read_stretch_response(data: &[u8]) -> Result<Stretch> {
 /// # Structure
 /// - RX: [R_CMD][SC][SPD]
 pub fn decode_read_speed_response(data: &[u8]) -> Result<Speed> {
-    Speed::new(read_param_byte(data)?)
+    Speed::new(read_param_byte(data, READ_REPLY, SubCommand::Speed)?)
 }
 
 /// Decode a current value read response
@@ -97,7 +117,7 @@ pub fn decode_read_speed_response(data: &[u8]) -> Result<Speed> {
 /// # Structure
 /// - RX: [R_CMD][SC][CUR]
 pub fn decode_read_current_response(data: &[u8]) -> Result<Current> {
-    Current::new(read_param_byte(data)?)
+    Current::new(read_param_byte(data, READ_REPLY, SubCommand::Current)?)
 }
 
 /// Decode a temperature value read response
@@ -105,7 +125,7 @@ pub fn decode_read_current_response(data: &[u8]) -> Result<Current> {
 /// # Structure
 /// - RX: [R_CMD][SC][TMP]
 pub fn decode_read_temperature_response(data: &[u8]) -> Result<Temperature> {
-    Temperature::new(read_param_byte(data)?)
+    Temperature::new(read_param_byte(data, READ_REPLY, SubCommand::Temperature)?)
 }
 
 /// Decode an angle read response (ICS3.6 only)
@@ -113,19 +133,7 @@ pub fn decode_read_temperature_response(data: &[u8]) -> Result<Temperature> {
 /// # Structure
 /// - RX: [R_CMD][SC][TCH_H][TCH_L]
 pub fn decode_read_touch_response(data: &[u8]) -> Result<Position> {
-    if data.len() < 4 {
-        return Err(Error::InvalidDataLength {
-            expected: 4,
-            actual: data.len(),
-        });
-    }
-
-    let tch_h = data[2];
-    let tch_l = data[3];
-
-    // Combine the position data in 7-bit parts
-    let position = (u16::from(tch_h) << 7) | u16::from(tch_l);
-    Position::new(position)
+    Position::new(decode_read_touch_response_raw(data)?)
 }
 
 /// Decode an angle read response (ICS3.6 only), returning the angle unchecked
@@ -133,11 +141,10 @@ pub fn decode_read_touch_response(data: &[u8]) -> Result<Position> {
 /// Same frame as [`decode_read_touch_response`], but any 14-bit value
 /// (0..=16383, manual p.14) is returned.
 pub fn decode_read_touch_response_raw(data: &[u8]) -> Result<u16> {
-    if data.len() < 4 {
-        return Err(Error::InvalidDataLength {
-            expected: 4,
-            actual: data.len(),
-        });
+    check_len(data, 4)?;
+    check_header(data[0], READ_REPLY)?;
+    if data[1] != SubCommand::Touch.as_u8() {
+        return Err(Error::DecodeError);
     }
 
     join_angle(data[2], data[3])
@@ -160,6 +167,10 @@ pub fn decode_read_id_response(data: &[u8]) -> Result<ServoId> {
     }
 
     let r_cmd = data[0];
+    // Manual v2.9 p.21 says ID replies keep their MSB and p.22's examples are
+    // 0xF4; p.22's prose ("the MSB becomes 0") contradicts its own 0xF3 example
+    // and is not followed.
+    check_header(r_cmd, ID_REPLY)?;
 
     // ID commands are returned without MSB masking (0b111XXXXX format)
     // Extract the lower 5 bits
@@ -190,6 +201,12 @@ pub fn decode_read_eeprom_response(data: &[u8]) -> Result<Eeprom> {
         });
     }
 
+    check_header(data[0], READ_REPLY)?;
+    if data[1] != SubCommand::Eeprom.as_u8() {
+        return Err(Error::DecodeError);
+    }
+    check_data(&data[2..66])?;
+
     // Skip R_CMD + SC
     let eeprom_data = &data[2..66];
     Eeprom::from_slice(eeprom_data)
@@ -200,7 +217,7 @@ pub fn decode_read_eeprom_response(data: &[u8]) -> Result<Eeprom> {
 /// # Structure
 /// - RX: [R_CMD][SC][STRC]
 pub fn decode_write_stretch_response(data: &[u8]) -> Result<Stretch> {
-    Stretch::new(read_param_byte(data)?)
+    Stretch::new(read_param_byte(data, WRITE_REPLY, SubCommand::Stretch)?)
 }
 
 /// Decode a speed write response
@@ -208,7 +225,7 @@ pub fn decode_write_stretch_response(data: &[u8]) -> Result<Stretch> {
 /// # Structure
 /// - RX: [R_CMD][SC][SPD]
 pub fn decode_write_speed_response(data: &[u8]) -> Result<Speed> {
-    Speed::new(read_param_byte(data)?)
+    Speed::new(read_param_byte(data, WRITE_REPLY, SubCommand::Speed)?)
 }
 
 /// Decode a current limit write response
@@ -216,7 +233,7 @@ pub fn decode_write_speed_response(data: &[u8]) -> Result<Speed> {
 /// # Structure
 /// - RX: [R_CMD][SC][CURLIM]
 pub fn decode_write_current_limit_response(data: &[u8]) -> Result<CurrentLimit> {
-    CurrentLimit::new(read_param_byte(data)?)
+    CurrentLimit::new(read_param_byte(data, WRITE_REPLY, SubCommand::Current)?)
 }
 
 /// Decode a temperature limit write response
@@ -224,7 +241,7 @@ pub fn decode_write_current_limit_response(data: &[u8]) -> Result<CurrentLimit> 
 /// # Structure
 /// - RX: [R_CMD][SC][TMPLIM]
 pub fn decode_write_temperature_limit_response(data: &[u8]) -> Result<Temperature> {
-    Temperature::new(read_param_byte(data)?)
+    Temperature::new(read_param_byte(data, WRITE_REPLY, SubCommand::Temperature)?)
 }
 
 /// Decode an EEPROM write response
@@ -238,6 +255,9 @@ pub const fn decode_write_eeprom_response(data: &[u8]) -> Result<()> {
             expected,
             actual: data.len(),
         });
+    }
+    if data[0] >> 5 != WRITE_REPLY || data[1] != SubCommand::Eeprom.as_u8() {
+        return Err(Error::DecodeError);
     }
     Ok(())
 }
@@ -254,6 +274,12 @@ pub fn decode_generic_read_response(data: &[u8], out_buf: &mut [u8]) -> Result<u
             expected: 4,
             actual: data.len(),
         });
+    }
+
+    check_header(data[0], READ_REPLY)?;
+    check_data(&data[1..4])?;
+    if data[1] != GENERIC {
+        return Err(Error::DecodeError);
     }
 
     let byte_count = data[3]; // BYTE
@@ -273,6 +299,11 @@ pub fn decode_generic_read_response(data: &[u8], out_buf: &mut [u8]) -> Result<u
             required: byte_count as usize,
             available: out_buf.len(),
         });
+    }
+
+    // Each half is a nibble: the upper four bits are 0 (manual p.28)
+    if data[data_start..expected].iter().any(|b| b & 0xF0 != 0) {
+        return Err(Error::DecodeError);
     }
 
     // Combine the split data
@@ -296,6 +327,9 @@ pub const fn decode_generic_write_response(data: &[u8]) -> Result<()> {
             expected,
             actual: data.len(),
         });
+    }
+    if data[0] >> 5 != WRITE_REPLY || data[1] != GENERIC || (data[2] | data[3]) & 0x80 != 0 {
+        return Err(Error::DecodeError);
     }
     Ok(())
 }

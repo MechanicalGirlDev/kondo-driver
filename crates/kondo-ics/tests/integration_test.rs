@@ -87,7 +87,7 @@ fn test_encode_write_stretch() {
 #[test]
 fn test_decode_position_response() {
     // R_CMD + TCH_H + TCH_L
-    let data = [0x81, 0x3A, 0x4C];
+    let data = [0x01, 0x3A, 0x4C];
     let (id, pos) = decode_position_response(&data).expect("decode should succeed");
 
     assert_eq!(id.value(), 1);
@@ -124,7 +124,7 @@ fn test_parity() {
     assert_eq!(calculate_parity(&[0xFF]), 0);
 
     // Multiple bytes
-    let data = [0x81, 0x3A, 0x4C];
+    let data = [0x01, 0x3A, 0x4C];
     let parity = calculate_parity(&data);
     assert!(parity == 0 || parity == 1);
 }
