@@ -1174,7 +1174,9 @@ mod tests {
     fn write_eeprom_sends_sixty_six_bytes_and_takes_a_two_byte_ack() {
         let (mut port, log) = bus(true, vec![vec![0x41, 0x00]]);
         let mut tx = IcsTransaction::new(&mut port);
-        tx.write_eeprom(sid(ID1), &Eeprom::new([0u8; 64])).unwrap();
+        let mut image = [0u8; 64];
+        (image[0], image[1], image[28]) = (0x5, 0xA, 0x5);
+        tx.write_eeprom(sid(ID1), &Eeprom::new(image)).unwrap();
         let w = written(&log);
         assert_eq!(w.len(), 66);
         assert_eq!(&w[..2], &[0xC1, 0x00]);

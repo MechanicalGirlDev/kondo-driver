@@ -211,6 +211,11 @@ pub fn encode_write_id(new_id: ServoId, buf: &mut [u8]) -> Result<usize> {
 /// - CMD: 0b110XXXXX (XXXXX is the servo ID)
 /// - SC: 0x00 (EEPROM)
 /// - EEPROM: 64 bytes of data
+///
+/// Returns [`Error::InvalidParameter`] unless the image has the structure of
+/// manual v2.9 p.23: `0x5A` in bytes 1-2 (as two nibbles), every byte a nibble,
+/// and a temperature limit other than 0. This says nothing about whether the
+/// values suit the servo; the transport compares them with a fresh read.
 pub fn encode_write_eeprom(id: ServoId, eeprom: &Eeprom, buf: &mut [u8]) -> Result<usize> {
     let required = 2 + Eeprom::SIZE;
     if buf.len() < required {
@@ -218,6 +223,14 @@ pub fn encode_write_eeprom(id: ServoId, eeprom: &Eeprom, buf: &mut [u8]) -> Resu
             required,
             available: buf.len(),
         });
+    }
+
+    let data = eeprom.as_bytes();
+    if !eeprom.validate_backup_character()
+        || data.iter().any(|b| b & 0xF0 != 0)
+        || (data[28] | data[29]) == 0
+    {
+        return Err(Error::InvalidParameter);
     }
 
     let cmd = build_command_header(MainCommand::Write, id.value());
