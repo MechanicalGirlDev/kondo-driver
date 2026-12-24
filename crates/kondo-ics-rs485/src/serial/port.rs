@@ -15,6 +15,8 @@ pub struct IcsSerialPort {
     unanswered: [Option<[u8; 3]>; 32],
     /// Opened at 115200 bps, where servo 0 does not mask its position reply.
     legacy_speed: bool,
+    /// Bit N: RAM parameters of servo N were written through this port.
+    ram_written: u32,
 }
 
 impl IcsSerialPort {
@@ -40,6 +42,7 @@ impl IcsSerialPort {
         let legacy_speed = port.baud_rate().is_ok_and(|baud| baud == 115_200);
         Self {
             legacy_speed,
+            ram_written: 0,
             port,
             stale: false,
             unanswered: [None; 32],
@@ -79,6 +82,17 @@ impl IcsSerialPort {
     /// Whether bytes are waiting to be read.
     pub(crate) fn has_pending(&self) -> Result<bool> {
         Ok(self.port.bytes_to_read()? != 0)
+    }
+
+    /// Note a write to a servo's RAM parameters. It is never forgotten: reopen
+    /// the port after power-cycling the servo.
+    pub(crate) fn note_ram_write(&mut self, id: u8) {
+        self.ram_written |= 1u32.checked_shl(u32::from(id)).unwrap_or(0);
+    }
+
+    /// Whether [`Self::note_ram_write`] was called for this servo.
+    pub(crate) fn ram_written(&self, id: u8) -> bool {
+        self.ram_written & 1u32.checked_shl(u32::from(id)).unwrap_or(0) != 0
     }
 
     /// Note that the receive stream can no longer be trusted.

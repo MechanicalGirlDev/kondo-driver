@@ -2,6 +2,7 @@
 
 use crate::error::{CliError, Result};
 use crate::serial::IcsSerialPort;
+use crate::serial::eeprom::{self, EepromWrite};
 use core::time::Duration;
 use kondo_ics::{
     Current, CurrentLimit, Eeprom, Position, ServoId, Speed, Stretch, SubCommand, Temperature,
@@ -493,6 +494,7 @@ impl<'a> IcsTransaction<'a> {
     /// Write stretch
     pub fn write_stretch(&mut self, id: ServoId, stretch: Stretch) -> Result<Stretch> {
         let mut tx_buf = [0u8; 3];
+        self.port.note_ram_write(id.value());
         let tx_len = encode_write_stretch(id, stretch, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
@@ -505,6 +507,7 @@ impl<'a> IcsTransaction<'a> {
     /// Write speed
     pub fn write_speed(&mut self, id: ServoId, speed: Speed) -> Result<Speed> {
         let mut tx_buf = [0u8; 3];
+        self.port.note_ram_write(id.value());
         let tx_len = encode_write_speed(id, speed, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
@@ -521,6 +524,7 @@ impl<'a> IcsTransaction<'a> {
         limit: CurrentLimit,
     ) -> Result<CurrentLimit> {
         let mut tx_buf = [0u8; 3];
+        self.port.note_ram_write(id.value());
         let tx_len = encode_write_current_limit(id, limit, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
@@ -537,6 +541,7 @@ impl<'a> IcsTransaction<'a> {
         limit: Temperature,
     ) -> Result<Temperature> {
         let mut tx_buf = [0u8; 3];
+        self.port.note_ram_write(id.value());
         let tx_len = encode_write_temperature_limit(id, limit, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
@@ -546,15 +551,57 @@ impl<'a> IcsTransaction<'a> {
         Ok(written)
     }
 
-    /// Write EEPROM
-    pub fn write_eeprom(&mut self, id: ServoId, eeprom: &Eeprom) -> Result<()> {
+    /// Write EEPROM, checked against the servo it goes to.
+    ///
+    /// The image must come from a read of this servo with only the wanted
+    /// parameters changed. In order:
+    ///
+    /// 1. `confirm` states that the servo was power-cycled since its last
+    ///    parameter write, and no such write went through this port (reading
+    ///    EEPROM returns RAM, manual p.16);
+    /// 2. the image has the documented structure ([`encode_write_eeprom`]);
+    /// 3. a fresh read agrees on the reserved calibration bytes and the ID, and
+    ///    on the baud rate unless `confirm` allows changing it;
+    /// 4. after the write, the EEPROM is read back and compared.
+    ///
+    /// An error from step 4 means the write was acknowledged: do not assume the
+    /// old contents are still there.
+    pub fn write_eeprom(
+        &mut self,
+        id: ServoId,
+        eeprom: &Eeprom,
+        confirm: EepromWrite,
+    ) -> Result<()> {
+        if !confirm.power_cycled_since_parameter_writes {
+            return Err(CliError::InvalidArgument(
+                "EEPROM write refused: the power cycle since the last parameter write is not \
+                 confirmed"
+                    .into(),
+            ));
+        }
+        if self.port.ram_written(id.value()) {
+            return Err(CliError::InvalidArgument(format!(
+                "EEPROM write refused: RAM parameters of servo {} were written through this \
+                 port; power-cycle it and reopen the port",
+                id.value()
+            )));
+        }
         let mut tx_buf = [0u8; 66]; // CMD + SC + 64bytes
         let tx_len = encode_write_eeprom(id, eeprom, &mut tx_buf)?;
+        let current = self.read_eeprom(id)?;
+        eeprom::check_change(id, &current, eeprom, confirm)?;
 
         let mut rx_buf = [0u8; 2]; // R_CMD + SC
         self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         decode_write_eeprom_response(&rx_buf)?;
+
+        let after = self.read_eeprom(id)?;
+        if !eeprom::matches_written(eeprom, &after) {
+            return Err(CliError::UnexpectedResponse(
+                "EEPROM read back after the write differs from the image written".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -585,6 +632,7 @@ impl<'a> IcsTransaction<'a> {
     pub fn generic_write(&mut self, id: ServoId, addr: u8, data: &[u8]) -> Result<()> {
         // Transmit: CMD + SC + ADDR + BYTE + (DAT_H, DAT_L) × len
         let mut tx_buf = vec![0u8; 4 + data.len() * 2];
+        self.port.note_ram_write(id.value());
         let tx_len = encode_generic_write(id, addr, data, &mut tx_buf)?;
 
         // Response: R_CMD + SC + ADDR + BYTE
@@ -1171,18 +1219,6 @@ mod tests {
     }
 
     #[test]
-    fn write_eeprom_sends_sixty_six_bytes_and_takes_a_two_byte_ack() {
-        let (mut port, log) = bus(true, vec![vec![0x41, 0x00]]);
-        let mut tx = IcsTransaction::new(&mut port);
-        let mut image = [0u8; 64];
-        (image[0], image[1], image[28]) = (0x5, 0xA, 0x5);
-        tx.write_eeprom(sid(ID1), &Eeprom::new(image)).unwrap();
-        let w = written(&log);
-        assert_eq!(w.len(), 66);
-        assert_eq!(&w[..2], &[0xC1, 0x00]);
-    }
-
-    #[test]
     fn generic_read_merges_the_nibble_pairs_the_device_sends_back() {
         // Manual p.28 example shape: TX A1 7F 00 02, RX 21 7F 00 02 + 2 nibble pairs.
         let (mut port, log) = bus(
@@ -1584,5 +1620,157 @@ mod tests {
         let other = Position::new(9000).unwrap();
         assert_unexpected(tx.set_position(sid(0), other));
         assert_unexpected(tx.set_position_fast(sid(0), other));
+    }
+
+    // --- EEPROM writes ----------------------------------------------------------
+
+    fn eeprom_image() -> [u8; 64] {
+        let mut d = [0u8; 64];
+        for (i, b) in d.iter_mut().enumerate() {
+            *b = (i % 7) as u8;
+        }
+        (d[0], d[1]) = (0x5, 0xA);
+        (d[14], d[15]) = (0x0, 0x4); // flags: only the fixed bit
+        (d[26], d[27]) = (0x0, 0xA); // 115200 bps
+        (d[28], d[29]) = (0x5, 0x0); // temperature limit 80
+        (d[56], d[57]) = (0x0, ID1);
+        d
+    }
+
+    fn eeprom_reply(image: [u8; 64]) -> Vec<u8> {
+        let mut reply = vec![0x21, 0x00];
+        reply.extend_from_slice(&image);
+        reply
+    }
+
+    const CONFIRMED: EepromWrite = EepromWrite {
+        power_cycled_since_parameter_writes: true,
+        change_baud_rate: false,
+    };
+
+    fn with(mut d: [u8; 64], index: usize, byte: u8) -> [u8; 64] {
+        d[index] = byte;
+        d
+    }
+
+    /// Number of bytes a fresh read puts on the wire.
+    const READ_ONLY: usize = 2;
+
+    /// Run a write of `new` against a servo holding `old` that reads back `after`.
+    fn write_over(
+        old: [u8; 64],
+        new: [u8; 64],
+        after: [u8; 64],
+        confirm: EepromWrite,
+    ) -> (Result<()>, usize) {
+        let (mut port, log) = bus(
+            true,
+            vec![eeprom_reply(old), vec![0x41, 0x00], eeprom_reply(after)],
+        );
+        let result =
+            IcsTransaction::new(&mut port).write_eeprom(sid(ID1), &Eeprom::new(new), confirm);
+        (result, written(&log).len())
+    }
+
+    #[test]
+    fn a_checked_eeprom_write_reads_writes_and_reads_back() {
+        let new = with(eeprom_image(), 4, 0x3); // speed
+        let (result, sent) = write_over(eeprom_image(), new, new, CONFIRMED);
+        result.unwrap();
+        assert_eq!(sent, 2 + 66 + 2);
+    }
+
+    #[test]
+    fn eeprom_write_needs_the_power_cycle_confirmation() {
+        let image = eeprom_image();
+        let (result, sent) = write_over(image, image, image, EepromWrite::default());
+        assert!(
+            matches!(result, Err(CliError::InvalidArgument(_))),
+            "{result:?}"
+        );
+        assert_eq!(sent, 0);
+    }
+
+    #[test]
+    fn eeprom_write_refuses_to_change_what_it_must_not() {
+        let old = eeprom_image();
+        // Reserved calibration bytes 25-26, 33-50, 55-56, the ID and the baud rate.
+        let protected = [24, 25, 32, 49, 54, 55, 56, 57, 26, 27];
+        for index in protected {
+            let new = with(old, index, old[index] ^ 0x1);
+            let (result, sent) = write_over(old, new, new, CONFIRMED);
+            assert!(result.is_err(), "byte {}", index + 1);
+            assert_eq!(sent, READ_ONLY, "byte {} reached the servo", index + 1);
+        }
+        // The fixed flag bit must stay 1.
+        let (result, sent) = write_over(old, with(old, 15, 0), old, CONFIRMED);
+        assert!(result.is_err());
+        assert_eq!(sent, READ_ONLY);
+    }
+
+    #[test]
+    fn eeprom_write_refuses_when_the_fresh_read_is_not_this_servos_image() {
+        let new = eeprom_image();
+        for old in [with(new, 0, 0), with(with(new, 56, 0), 57, 2)] {
+            let (result, sent) = write_over(old, new, new, CONFIRMED);
+            assert!(result.is_err());
+            assert_eq!(sent, READ_ONLY);
+        }
+    }
+
+    #[test]
+    fn the_baud_rate_changes_only_when_asked_and_only_to_a_documented_code() {
+        let old = eeprom_image();
+        let change = EepromWrite {
+            change_baud_rate: true,
+            ..CONFIRMED
+        };
+        let new = with(old, 27, 0x0); // 1.25 Mbps
+        write_over(old, new, new, change).0.unwrap();
+        let (result, sent) = write_over(old, with(old, 27, 0x5), old, change);
+        assert!(result.is_err());
+        assert_eq!(sent, READ_ONLY);
+    }
+
+    #[test]
+    fn eeprom_write_compares_the_read_back() {
+        let old = eeprom_image();
+        let new = with(old, 4, 0x3);
+        let (result, _) = write_over(old, new, old, CONFIRMED);
+        assert!(
+            matches!(result, Err(CliError::UnexpectedResponse(_))),
+            "{result:?}"
+        );
+        // The FREE flag is read-only and follows the servo's state (p.25).
+        write_over(old, new, with(new, 15, 0x6), CONFIRMED)
+            .0
+            .unwrap();
+    }
+
+    #[test]
+    fn eeprom_write_is_refused_after_a_ram_write_through_this_port() {
+        // Reading EEPROM returns RAM (manual p.16): writing that image back would
+        // make the temporary value permanent.
+        type RamWrite = fn(&mut IcsTransaction<'_>);
+        let writes: [RamWrite; 5] = [
+            |tx| drop(tx.write_stretch(sid(ID1), Stretch::new(9).unwrap())),
+            |tx| drop(tx.write_speed(sid(ID1), Speed::new(9).unwrap())),
+            |tx| drop(tx.write_current_limit(sid(ID1), CurrentLimit::new(9).unwrap())),
+            |tx| drop(tx.write_temperature_limit(sid(ID1), Temperature::new(9).unwrap())),
+            |tx| drop(tx.generic_write(sid(ID1), 0, &[1])),
+        ];
+        for write in writes {
+            let (mut port, log) = bus(true, vec![vec![]]);
+            write(&mut IcsTransaction::new(&mut port));
+            let before = written(&log).len();
+            // A new transaction on the same port still knows.
+            let mut tx = IcsTransaction::new(&mut port);
+            let result = tx.write_eeprom(sid(ID1), &Eeprom::new(eeprom_image()), CONFIRMED);
+            assert!(
+                matches!(result, Err(CliError::InvalidArgument(_))),
+                "{result:?}"
+            );
+            assert_eq!(written(&log).len(), before);
+        }
     }
 }
