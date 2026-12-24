@@ -88,9 +88,17 @@ impl<'a> IcsTransaction<'a> {
 
     /// Send a command and receive a response
     ///
-    /// Because RS485 is half-duplex, skip reading back our own echo after transmission
-    /// (skip reading the echo only if skip_echo is set)
-    fn execute(&mut self, tx_buf: &[u8], rx_buf: &mut [u8], expected_len: usize) -> Result<usize> {
+    /// `rx_buf` is filled completely or an error is returned. The reply is
+    /// accepted only if it is the reply to this command:
+    ///
+    /// - the echo (when the link has one) equals the bytes sent,
+    /// - the header is the command header with its MSB cleared,
+    /// - every following byte is 7-bit,
+    /// - the sub-command (and address and count of generic commands) is repeated.
+    ///
+    /// No bytes are skipped in search of a header: after an error the rest of the
+    /// stream is discarded by the next transaction.
+    fn execute(&mut self, tx_buf: &[u8], rx_buf: &mut [u8]) -> Result<()> {
         // Clear the buffer (ensure no data from the previous transaction remains)
         self.port.drain_input_buffer()?;
 
@@ -98,71 +106,69 @@ impl<'a> IcsTransaction<'a> {
         self.port.write(tx_buf)?;
         self.port.flush()?;
 
-        // Skip echo (the number of bytes sent)
-        if !self.skip_echo {
-            let mut echo = [0u8; MAX_PACKET_SIZE];
-            self.port.read_exact(&mut echo[..tx_buf.len()])?;
-        } else {
-            // When skipping the echo, wait until the full response is buffered
-            if self.post_flush_delay_us > 0 {
-                sleep(Duration::from_micros(self.post_flush_delay_us));
-            }
+        let result = self.receive(tx_buf, rx_buf);
+        if result.is_err() {
+            self.port.mark_stale();
         }
-
-        // Receive response
-        self.receive_response_with_sync(tx_buf, rx_buf, expected_len)?;
-
-        Ok(expected_len)
+        result
     }
 
-    /// Receive the response while synchronizing
-    ///
-    /// If the remaining sent data is in the buffer, find the response header to synchronize
-    /// When the first byte of the sent command (0x80 | ID) is detected, skip the entire sent data
-    fn receive_response_with_sync(
-        &mut self,
-        tx_buf: &[u8],
-        rx_buf: &mut [u8],
-        expected_len: usize,
-    ) -> Result<()> {
-        // First byte of the sent command (0x80 | ID)
-        let tx_header = tx_buf[0];
-        // Expected response header (ID only, no MSB)
-        let expected_rx_header = tx_header & 0x7F;
+    /// Read our own frame back and compare it with what was sent.
+    fn expect_echo(&mut self, sent: &[u8]) -> Result<()> {
+        let mut echo = [0u8; MAX_PACKET_SIZE];
+        self.read_or_timeout(&mut echo[..sent.len()])?;
+        check_echo(sent, &echo[..sent.len()])
+    }
 
-        // Maximum number of bytes to skip
-        let max_skip = 16;
-
-        for _ in 0..max_skip {
-            // Read one byte
-            let mut header = [0u8; 1];
-            self.read_or_timeout(&mut header)?;
-
-            // If it matches the first byte of the sent command, skip the entire sent data
-            if header[0] == tx_header {
-                // Skip the remaining sent data (excluding the first byte)
-                if tx_buf.len() > 1 {
-                    let mut skip_buf = [0u8; MAX_PACKET_SIZE];
-                    self.read_or_timeout(&mut skip_buf[..tx_buf.len() - 1])?;
-                }
-                // Continue reading the next byte after skipping the sent data
-                continue;
-            }
-
-            // If it matches the expected response header, process it as the response
-            if header[0] == expected_rx_header {
-                rx_buf[0] = header[0];
-                if expected_len > 1 {
-                    self.read_or_timeout(&mut rx_buf[1..expected_len])?;
-                }
-                return Ok(());
-            }
-
-            // Ignore any other bytes and read the next one
+    fn receive(&mut self, tx_buf: &[u8], rx_buf: &mut [u8]) -> Result<()> {
+        if !self.skip_echo {
+            self.expect_echo(tx_buf)?;
+        } else if self.post_flush_delay_us > 0 {
+            // When skipping the echo, wait until the full response is buffered
+            sleep(Duration::from_micros(self.post_flush_delay_us));
         }
 
-        // Return an error if the maximum number of skipped bytes is reached
-        Err(CliError::Timeout)
+        let mut header = [0u8; 1];
+        self.read_or_timeout(&mut header)?;
+        // The link echoes although the caller said it would not. A complete,
+        // exact copy of our frame cannot be mistaken for anything else, so it is
+        // stepped over.
+        if self.skip_echo && header[0] == tx_buf[0] {
+            let mut rest = [0u8; MAX_PACKET_SIZE];
+            self.read_or_timeout(&mut rest[..tx_buf.len() - 1])?;
+            check_echo(&tx_buf[1..], &rest[..tx_buf.len() - 1])?;
+            self.read_or_timeout(&mut header)?;
+        }
+
+        let expected = tx_buf[0] & 0x7F;
+        if header[0] != expected {
+            return Err(CliError::UnexpectedResponse(format!(
+                "reply header {:#04X}, expected {expected:#04X}",
+                header[0]
+            )));
+        }
+        rx_buf[0] = header[0];
+        self.read_or_timeout(&mut rx_buf[1..])?;
+
+        if rx_buf[1..].iter().any(|b| b & 0x80 != 0) {
+            return Err(CliError::UnexpectedResponse(format!(
+                "reply data byte with the top bit set: {rx_buf:02X?}"
+            )));
+        }
+        // Position frames carry an angle back; the others repeat what was asked.
+        let repeated = match tx_buf[0] >> 5 {
+            0b100 => 0,
+            _ if tx_buf[1] == 0x7F => 3,
+            _ => 1,
+        };
+        if rx_buf[1..=repeated] != tx_buf[1..=repeated] {
+            return Err(CliError::UnexpectedResponse(format!(
+                "reply to another request: {:02X?}, sent {:02X?}",
+                &rx_buf[1..=repeated],
+                &tx_buf[1..=repeated]
+            )));
+        }
+        Ok(())
     }
 
     // Position control
@@ -182,41 +188,57 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
         self.port.write(&tx_buf[..tx_len])?;
         self.port.flush()?;
+        self.port.note_unanswered(id.value(), tx_buf);
         Ok(())
     }
 
     /// Quickly set the position and get the current position (for continuous control loops)
     ///
     /// Like `set_position`, reads the response and returns the current position, but applies the following optimizations:
-    /// - Skip draining the buffer (assuming the previous response was read successfully)
-    /// - Skip synchronization logic (read directly using a fixed length)
+    /// - Skip draining the buffer, unless an earlier reply on this port was refused or missing
+    /// - Read directly using a fixed length
     /// - Use only a fixed-size stack buffer (no heap allocation)
     /// - Skip the delay in no-echo mode (`read_exact` waits for data to arrive)
     ///
     /// Call `drain_buffer()` once before making repeated calls.
+    ///
+    /// The echo (if any) must equal the bytes sent and the reply header must be
+    /// this servo's. ICS replies carry no sequence number, so on a link without
+    /// echo a complete late reply of the same servo that arrives after this call
+    /// has started cannot be told from the current one.
     pub fn set_position_fast(&mut self, id: ServoId, pos: Position) -> Result<Position> {
         let mut tx_buf = [0u8; 3];
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
+
+        if self.port.is_stale() {
+            self.port.drain_input_buffer()?;
+        }
 
         // Send
         self.port.write(&tx_buf[..tx_len])?;
         self.port.flush()?;
 
-        // The 3 response bytes read (the servo's current position). With echo enabled, the first 3 bytes are
-        // our own sent data, so the last 3 bytes are the response.
+        let result = self.receive_position_fast(id, &tx_buf);
+        if result.is_err() {
+            self.port.mark_stale();
+        }
+        result
+    }
+
+    fn receive_position_fast(&mut self, id: ServoId, sent: &[u8; 3]) -> Result<Position> {
         let mut rx = [0u8; 3];
         if !self.skip_echo {
             // Read all 6 bytes at once: echo (3) + response (3)
             let mut buf = [0u8; 6];
             self.read_or_timeout(&mut buf)?;
+            check_echo(sent, &buf[..3])?;
             rx.copy_from_slice(&buf[3..6]);
         } else {
             // no-echo: read only the response (3 bytes) (`read_exact` waits for data to arrive)
             self.read_or_timeout(&mut rx)?;
         }
 
-        // The response is the present position. A decode failure means the byte stream is out of sync, so return
-        // Err so the caller can recover by draining the buffer (same handling as `set_position`).
+        // Return Err on anything but this servo's reply so the caller can recover
         decode_own_position(id, &rx)
     }
 
@@ -226,7 +248,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_position(id, pos, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         decode_own_position(id, &rx_buf)
     }
@@ -273,7 +295,14 @@ impl<'a> IcsTransaction<'a> {
                 Err(e) => return Err(e),
             }
         }
-        Ok(split_batch_replies(&buf[..got], ids, self.skip_echo, out))
+        let skip_echo = self.skip_echo;
+        let port = &*self.port;
+        let matched =
+            split_batch_replies(&buf[..got], ids, skip_echo, |id| port.unanswered(id), out);
+        if matched < ids.len() {
+            self.port.mark_stale();
+        }
+        Ok(matched)
     }
 
     /// Get the current position
@@ -310,7 +339,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Stretch, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let stretch = decode_read_stretch_response(&rx_buf)?;
         Ok(stretch)
@@ -322,7 +351,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Speed, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let speed = decode_read_speed_response(&rx_buf)?;
         Ok(speed)
@@ -334,7 +363,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Current, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let current = decode_read_current_response(&rx_buf)?;
         Ok(current)
@@ -346,7 +375,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Temperature, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let temp = decode_read_temperature_response(&rx_buf)?;
         Ok(temp)
@@ -358,7 +387,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Touch, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 4];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 4)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let pos = decode_read_touch_response(&rx_buf)?;
         Ok(pos)
@@ -370,7 +399,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_read(id, SubCommand::Eeprom, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 66]; // R_CMD + SC + 64bytes
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 66)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let eeprom = decode_read_eeprom_response(&rx_buf)?;
         Ok(eeprom)
@@ -384,7 +413,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_write_stretch(id, stretch, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let written = decode_write_stretch_response(&rx_buf)?;
         Ok(written)
@@ -396,7 +425,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_write_speed(id, speed, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let written = decode_write_speed_response(&rx_buf)?;
         Ok(written)
@@ -412,7 +441,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_write_current_limit(id, limit, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let written = decode_write_current_limit_response(&rx_buf)?;
         Ok(written)
@@ -428,7 +457,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_write_temperature_limit(id, limit, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 3];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 3)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let written = decode_write_temperature_limit_response(&rx_buf)?;
         Ok(written)
@@ -440,7 +469,7 @@ impl<'a> IcsTransaction<'a> {
         let tx_len = encode_write_eeprom(id, eeprom, &mut tx_buf)?;
 
         let mut rx_buf = [0u8; 2]; // R_CMD + SC
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 2)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         decode_write_eeprom_response(&rx_buf)?;
         Ok(())
@@ -459,7 +488,7 @@ impl<'a> IcsTransaction<'a> {
         // Response: R_CMD + SC + ADDR + BYTE + (DAT_H, DAT_L) × byte_count
         let expected = 4 + (byte_count as usize) * 2;
         let mut rx_buf = vec![0u8; expected];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, expected)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         let mut out = vec![0u8; byte_count as usize];
         let n = decode_generic_read_response(&rx_buf, &mut out)?;
@@ -477,7 +506,7 @@ impl<'a> IcsTransaction<'a> {
 
         // Response: R_CMD + SC + ADDR + BYTE
         let mut rx_buf = [0u8; 4];
-        let _ = self.execute(&tx_buf[..tx_len], &mut rx_buf, 4)?;
+        self.execute(&tx_buf[..tx_len], &mut rx_buf)?;
 
         decode_generic_write_response(&rx_buf)?;
         Ok(())
@@ -509,8 +538,7 @@ impl<'a> IcsTransaction<'a> {
                 sleep(Duration::from_micros(self.post_flush_delay_us));
             }
         } else {
-            let mut echo = [0u8; 4];
-            self.read_or_timeout(&mut echo[..tx_buf.len()])?;
+            self.expect_echo(tx_buf)?;
         }
 
         let mut rx = [0u8; 1];
@@ -574,17 +602,19 @@ fn reply_stride(skip_echo: bool) -> usize {
     if skip_echo { 3 } else { 6 }
 }
 
-/// Split a batch reply buffer into per-servo positions, stopping at the first slice whose
-/// id does not match the servo we expect there.
+/// Split a batch reply buffer into per-servo positions, stopping at the first slice that
+/// is not the reply of the servo we expect there.
 ///
 /// A missing or late reply shifts every later slice by 3 bytes, which would hand each servo
 /// its neighbour's position — the exact failure `decode_own_position` exists to catch. The
 /// ids make that detectable, so the tail is dropped instead: those joints keep their previous
-/// measurement (the commands went out regardless).
+/// measurement (the commands went out regardless). On a link with echo, each slice must also
+/// start with the frame that was sent to that servo (`sent`).
 fn split_batch_replies(
     buf: &[u8],
     ids: &[ServoId],
     skip_echo: bool,
+    sent: impl Fn(u8) -> Option<[u8; 3]>,
     out: &mut [Option<Position>],
 ) -> usize {
     for slot in out.iter_mut().take(ids.len()) {
@@ -596,8 +626,11 @@ fn split_batch_replies(
         let Some(chunk) = buf.get(i * stride..(i + 1) * stride) else {
             break;
         };
-        // With the echo present the first 3 bytes are our own command.
-        let Ok(pos) = decode_own_position(*id, &chunk[stride - 3..]) else {
+        let (echo, reply) = chunk.split_at(stride - 3);
+        if !skip_echo && sent(id.value()).is_none_or(|frame| echo != frame) {
+            break;
+        }
+        let Ok(pos) = decode_own_position(*id, reply) else {
             break;
         };
         out[i] = Some(pos);
@@ -606,7 +639,16 @@ fn split_batch_replies(
     matched
 }
 
-/// Decode a position reply and reject one that came from a different servo.
+fn check_echo(sent: &[u8], echo: &[u8]) -> Result<()> {
+    if echo == sent {
+        return Ok(());
+    }
+    Err(CliError::UnexpectedResponse(format!(
+        "echo differs from the frame sent: {echo:02X?}, sent {sent:02X?}"
+    )))
+}
+
+/// Decode a position reply and reject anything but this servo's.
 ///
 /// The reply header carries the responding servo's ID. After a timeout on servo N its
 /// late reply can still be sitting in the receive buffer and would otherwise be read as
@@ -614,14 +656,15 @@ fn split_batch_replies(
 /// to -2.27 rad for one control tick (bag `20260828-195512.mcap`). Returning `Err`
 /// makes the caller drain and resync, exactly like a decode failure.
 fn decode_own_position(id: ServoId, rx: &[u8]) -> Result<Position> {
-    let (reply_id, pos) = decode_position_response(rx)?;
-    if reply_id != id {
+    // Position reply header: 0b000iiiii (manual v2.9 p.13).
+    let header = rx.first().copied().unwrap_or_default();
+    if header != id.value() {
         return Err(CliError::UnexpectedResponse(format!(
-            "position reply from servo {} while talking to servo {}",
-            reply_id.value(),
+            "position reply header {header:#04X} while talking to servo {}",
             id.value()
         )));
     }
+    let (_, pos) = decode_position_response(rx)?;
     Ok(pos)
 }
 
@@ -635,6 +678,11 @@ mod tests {
         [id, 0x3A, 0x4C]
     }
 
+    /// The frame `reply`'s command would have been.
+    fn sent(id: u8) -> Option<[u8; 3]> {
+        Some([0x80 | id, 0x3A, 0x4C])
+    }
+
     #[test]
     fn batch_split_takes_every_reply_in_order() {
         let ids: Vec<ServoId> = (1..=3).map(|i| ServoId::new(i).unwrap()).collect();
@@ -643,7 +691,7 @@ mod tests {
             buf.extend_from_slice(&reply(i));
         }
         let mut out = vec![None; 3];
-        assert_eq!(split_batch_replies(&buf, &ids, true, &mut out), 3);
+        assert_eq!(split_batch_replies(&buf, &ids, true, sent, &mut out), 3);
         assert!(out.iter().all(|p| p.map(Position::value) == Some(7500)));
     }
 
@@ -657,7 +705,7 @@ mod tests {
         buf.extend_from_slice(&reply(3));
         buf.extend_from_slice(&reply(3));
         let mut out = vec![None; 3];
-        assert_eq!(split_batch_replies(&buf, &ids, true, &mut out), 1);
+        assert_eq!(split_batch_replies(&buf, &ids, true, sent, &mut out), 1);
         assert!(out[0].is_some());
         assert_eq!(out[1], None, "the desynced tail is dropped, not taken");
         assert_eq!(out[2], None);
@@ -671,7 +719,7 @@ mod tests {
         buf.extend_from_slice(&reply(2));
         // Third reply timed out: only 6 of the 9 bytes are here.
         let mut out = vec![None; 3];
-        assert_eq!(split_batch_replies(&buf, &ids, true, &mut out), 2);
+        assert_eq!(split_batch_replies(&buf, &ids, true, sent, &mut out), 2);
         assert_eq!(out[2], None);
     }
 
@@ -684,7 +732,7 @@ mod tests {
             buf.extend_from_slice(&reply(i));
         }
         let mut out = vec![None; 2];
-        assert_eq!(split_batch_replies(&buf, &ids, false, &mut out), 2);
+        assert_eq!(split_batch_replies(&buf, &ids, false, sent, &mut out), 2);
         assert!(out.iter().all(|p| p.map(Position::value) == Some(7500)));
     }
 
@@ -779,9 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resync_scan_walks_past_an_echo_the_caller_said_would_not_be_there() {
-        // skip_echo is a per-bus setting; when it is wrong the sync scan is what saves the
-        // frame — it recognises our own command bytes and steps over the whole frame.
+    fn an_exact_echo_the_caller_said_would_not_be_there_is_stepped_over() {
         let (mut port, _log) = bus(true, vec![vec![0x01, P7500_H, P7500_L]]);
         let mut tx = IcsTransaction::new(&mut port);
         tx.set_skip_echo(true);
@@ -792,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn the_resync_scan_gives_up_after_sixteen_unrecognised_bytes() {
+    fn unrecognised_bytes_are_refused_at_once() {
         // Neither our own header (0x81) nor the expected reply header (0x01).
         let (mut port, _log) = bus(false, vec![vec![0x55; 20]]);
         let mut tx = IcsTransaction::new(&mut port);
@@ -800,7 +846,7 @@ mod tests {
         let err = tx
             .set_position(sid(ID1), Position::new(7500).unwrap())
             .unwrap_err();
-        assert!(matches!(err, CliError::Timeout), "{err}");
+        assert!(matches!(err, CliError::UnexpectedResponse(_)), "{err}");
     }
 
     #[test]
@@ -817,7 +863,7 @@ mod tests {
     #[test]
     fn a_position_reply_carrying_another_servos_id_is_refused() {
         // Servo 2 answering while we talk to servo 1 — the -2.27 rad glitch this guards.
-        // The header 0x02 is neither 0x81 nor 0x01, so the scan skips it and then runs dry.
+        // The header 0x02 is neither 0x81 nor 0x01.
         let (mut port, _log) = bus(false, vec![vec![0x02, P7500_H, P7500_L]]);
         let mut tx = IcsTransaction::new(&mut port);
         tx.set_skip_echo(true);
@@ -1173,5 +1219,153 @@ mod tests {
             7500
         );
         assert_eq!(written(&log), vec![0x81, P7500_H, P7500_L]);
+    }
+
+    // --- the reply must be this command's reply ---------------------------------
+
+    fn p7500() -> Position {
+        Position::new(7500).unwrap()
+    }
+
+    fn assert_unexpected<T: core::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(CliError::UnexpectedResponse(_))), "{r:?}");
+    }
+
+    /// Port with leftovers of an earlier transaction already in the receive buffer.
+    fn bus_with_leftover(echo: bool, leftover: &[u8], replies: Vec<Vec<u8>>) -> IcsSerialPort {
+        let (mut fake, _log) = FakePort::new(echo, replies);
+        fake.preload(leftover);
+        IcsSerialPort::from_port(Box::new(fake))
+    }
+
+    #[test]
+    fn fast_path_refuses_an_echo_that_is_not_what_was_sent() {
+        // A late 3-byte reply shifts the 6-byte window so that our own command sits
+        // where the reply belongs; it used to come back as the measured position.
+        let actual = vec![0x01, 0x3B, 0x30];
+        let mut port = bus_with_leftover(true, &[0x01, P7500_H, P7500_L], vec![actual; 3]);
+        let mut tx = IcsTransaction::new(&mut port);
+        assert_unexpected(tx.set_position_fast(sid(ID1), Position::new(9000).unwrap()));
+        // The next call recovers by itself: the rest of the frame is discarded.
+        let pos = tx
+            .set_position_fast(sid(ID1), Position::new(9100).unwrap())
+            .unwrap();
+        assert_eq!(pos.value(), 7600);
+    }
+
+    #[test]
+    fn fast_path_refuses_a_command_where_the_reply_header_belongs() {
+        // no_echo on a link that does echo: the command must not look like a measurement.
+        let mut port = bus_with_leftover(true, &[], vec![vec![0x01, P7500_H, P7500_L]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.set_position_fast(sid(ID1), Position::new(9000).unwrap()));
+    }
+
+    #[test]
+    fn fast_path_drains_the_rest_of_a_broken_stream_before_the_next_command() {
+        for (echo, broken) in [
+            (false, vec![0x02, P7500_H, P7500_L, 0x01, 0x00, 0x00]),
+            (false, vec![0x01, 0x00]),
+        ] {
+            let (mut port, _log) = bus(echo, vec![broken, vec![0x01, P7500_H, P7500_L]]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            assert!(tx.set_position_fast(sid(ID1), p7500()).is_err());
+            assert_eq!(
+                tx.set_position_fast(sid(ID1), p7500()).unwrap().value(),
+                7500
+            );
+        }
+    }
+
+    #[test]
+    fn leftovers_are_drained_on_a_no_echo_link_too() {
+        let mut port = bus_with_leftover(
+            false,
+            &[0x01, 0x00, 0x01],
+            vec![vec![0x01, P7500_H, P7500_L]],
+        );
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_eq!(tx.set_position(sid(ID1), p7500()).unwrap().value(), 7500);
+    }
+
+    #[test]
+    fn a_wrong_echo_is_refused_by_the_synchronised_path() {
+        // The line returns something else than what was sent (a collision).
+        let (mut port, _log) = bus(false, vec![vec![0x81, 0x3A, 0x00, 0x01, 0x3A, 0x4C]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        assert_unexpected(tx.set_position(sid(ID1), p7500()));
+    }
+
+    #[test]
+    fn a_wrong_header_is_an_error_and_is_not_skipped_over() {
+        // 0x21 is a read reply: the old scan walked past it to later bytes.
+        let (mut port, _log) = bus(false, vec![vec![0x21, 0x01, P7500_H, P7500_L]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.set_position(sid(ID1), p7500()));
+    }
+
+    #[test]
+    fn parameter_replies_must_match_servo_sub_command_and_msb() {
+        for reply in [
+            vec![0x22, 0x04, 30], // another servo
+            vec![0x41, 0x04, 30], // a write reply
+            vec![0x21, 0x01, 30], // the stretch reply
+            vec![0x21, 0x04, 0x9E],
+        ] {
+            let (mut port, _log) = bus(false, vec![reply]);
+            let mut tx = IcsTransaction::new(&mut port);
+            tx.set_skip_echo(true);
+            assert_unexpected(tx.read_temperature(sid(ID1)));
+        }
+        let (mut port, _log) = bus(false, vec![vec![0x41, 0x02, 5]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.write_stretch(sid(ID1), Stretch::new(60).unwrap()));
+    }
+
+    #[test]
+    fn generic_replies_must_repeat_address_and_count() {
+        let (mut port, _log) = bus(false, vec![vec![0x21, 0x7F, 0x02, 0x01, 0x0A, 0x0B]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.generic_read(sid(ID1), 0x00, 1));
+        let (mut port, _log) = bus(false, vec![vec![0x41, 0x7F, 0x00, 0x02]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        tx.set_skip_echo(true);
+        assert_unexpected(tx.generic_write(sid(ID1), 0x00, &[0xAB]));
+    }
+
+    #[test]
+    fn a_missing_echo_is_a_timeout() {
+        let (mut port, _log) = bus(false, vec![vec![]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        assert!(matches!(
+            tx.set_position(sid(ID1), p7500()),
+            Err(CliError::Timeout)
+        ));
+        assert!(!tx.ping(sid(ID1)).unwrap());
+    }
+
+    #[test]
+    fn batch_read_checks_the_echo_against_what_was_sent() {
+        // Six stale bytes that look like an echo+reply pair of an earlier command.
+        let (mut fake, _log) = FakePort::new(true, vec![vec![0x01, 0x3B, 0x30]]);
+        fake.preload(&[0x81, P7500_H, P7500_L, 0x01, P7500_H, P7500_L]);
+        let mut port = IcsSerialPort::from_port(Box::new(fake));
+        let mut tx = IcsTransaction::new(&mut port);
+        let ids = [sid(ID1)];
+        tx.send_position_no_response(ids[0], Position::new(9000).unwrap())
+            .unwrap();
+        let mut buf = [0u8; 6];
+        let mut out = [None; 1];
+        assert_eq!(
+            tx.read_positions_batch(&ids, &mut buf, &mut out).unwrap(),
+            0
+        );
+        assert_eq!(out[0], None);
     }
 }

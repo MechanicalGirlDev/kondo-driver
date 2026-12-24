@@ -9,6 +9,10 @@ use std::io::{Read, Write};
 #[derive(Debug)]
 pub struct IcsSerialPort {
     port: Box<dyn SerialPort>,
+    /// A reply was refused or missing, so bytes of it may still arrive.
+    stale: bool,
+    /// Last position frame written without reading its reply, per servo ID.
+    unanswered: [Option<[u8; 3]>; 32],
 }
 
 impl IcsSerialPort {
@@ -27,7 +31,15 @@ impl IcsSerialPort {
             .flow_control(serialport::FlowControl::None)
             .open()?;
 
-        Ok(Self { port })
+        Ok(Self::wrap(port))
+    }
+
+    fn wrap(port: Box<dyn SerialPort>) -> Self {
+        Self {
+            port,
+            stale: false,
+            unanswered: [None; 32],
+        }
     }
 
     /// Wrap an already-open port.
@@ -39,7 +51,29 @@ impl IcsSerialPort {
     /// Behind the `testing` feature so hs-hal's bus loop can be driven the same way.
     #[cfg(any(test, feature = "testing"))]
     pub fn from_port(port: Box<dyn SerialPort>) -> Self {
-        Self { port }
+        Self::wrap(port)
+    }
+
+    /// Note that the receive stream can no longer be trusted.
+    pub(crate) fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether [`Self::mark_stale`] was called since the last drain.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Remember a position frame whose reply is read later (batch mode).
+    pub(crate) fn note_unanswered(&mut self, id: u8, frame: [u8; 3]) {
+        if let Some(slot) = self.unanswered.get_mut(usize::from(id)) {
+            *slot = Some(frame);
+        }
+    }
+
+    /// The last frame noted by [`Self::note_unanswered`] for this servo.
+    pub(crate) fn unanswered(&self, id: u8) -> Option<[u8; 3]> {
+        self.unanswered.get(usize::from(id)).copied().flatten()
     }
 
     /// Send data
@@ -94,6 +128,7 @@ impl IcsSerialPort {
             let mut discard = vec![0u8; bytes_available as usize];
             let _ = self.port.read(&mut discard);
         }
+        self.stale = false;
         Ok(())
     }
 
