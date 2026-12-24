@@ -379,24 +379,23 @@ impl<'a> IcsTransaction<'a> {
         Ok(matched)
     }
 
-    /// Get the current position
+    /// Get the current position with the ICS3.6 angle-read command.
     ///
-    /// Prefer the ICS3.6 angle-read command (which does not stop movement), and
-    /// fall back to the FREE-send method if there is no response (timeout).
+    /// Torque is not touched. An error, including [`CliError::Timeout`], is
+    /// returned as it is: a lost reply must never release a loaded joint. ICS3.5
+    /// servos do not answer this command; see
+    /// [`Self::read_position_by_releasing_torque`].
     pub fn get_position(&mut self, id: ServoId) -> Result<Position> {
-        match self.read_touch(id) {
-            Ok(pos) => Ok(pos),
-            Err(CliError::Timeout) => self.get_position_via_free(id),
-            Err(e) => Err(e),
-        }
+        self.read_touch(id)
     }
 
-    /// Get the current position (send FREE position 0; torque is temporarily released)
+    /// Read the position of a servo without the angle-read command (ICS3.5) by
+    /// sending FREE (manual v2.9 p.14).
     ///
-    /// Fallback for servos such as ICS3.5 that do not support the angle-read command.
-    fn get_position_via_free(&mut self, id: ServoId) -> Result<Position> {
-        let free_pos = Position::new(0)?;
-        self.set_position(id, free_pos)
+    /// **This releases torque and leaves the servo limp**: a loaded joint falls.
+    /// Call it only when that is safe. Same wire frame as [`Self::free`].
+    pub fn read_position_by_releasing_torque(&mut self, id: ServoId) -> Result<Position> {
+        self.free(id)
     }
 
     /// Set the servo to the FREE state
@@ -1271,18 +1270,27 @@ mod tests {
     }
 
     #[test]
-    fn get_position_prefers_the_angle_command_and_falls_back_to_free() {
-        // ICS3.6: the angle read answers, so no FREE is sent and torque is kept.
+    fn get_position_never_releases_torque() {
         let (mut port, log) = bus(true, vec![vec![0x21, 0x05, P7500_H, P7500_L]]);
         let mut tx = IcsTransaction::new(&mut port);
         assert_eq!(tx.get_position(sid(ID1)).unwrap().value(), 7500);
         assert_eq!(written(&log), vec![0xA1, 0x05]);
 
-        // ICS3.5: no answer to the angle read, so it falls back to sending FREE (pos 0).
+        // One lost reply (or an ICS3.5 servo): the timeout comes back and nothing
+        // else goes on the wire.
         let (mut port, log) = bus(true, vec![vec![], vec![0x01, P7500_H, P7500_L]]);
         let mut tx = IcsTransaction::new(&mut port);
-        assert_eq!(tx.get_position(sid(ID1)).unwrap().value(), 7500);
-        assert_eq!(written(&log), vec![0xA1, 0x05, 0x81, 0x00, 0x00]);
+        assert!(matches!(tx.get_position(sid(ID1)), Err(CliError::Timeout)));
+        assert_eq!(written(&log), vec![0xA1, 0x05]);
+    }
+
+    #[test]
+    fn reading_by_releasing_torque_is_its_own_call() {
+        let (mut port, log) = bus(true, vec![vec![0x01, P7500_H, P7500_L]]);
+        let mut tx = IcsTransaction::new(&mut port);
+        let pos = tx.read_position_by_releasing_torque(sid(ID1)).unwrap();
+        assert_eq!(pos.value(), 7500);
+        assert_eq!(written(&log), vec![0x81, 0x00, 0x00]);
     }
 
     #[test]

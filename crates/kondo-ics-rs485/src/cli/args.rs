@@ -94,10 +94,14 @@ pub enum PositionCommands {
         id: u8,
     },
 
-    /// Get current position
+    /// Get current position (ICS3.6 angle read; torque is not touched)
     Get {
         /// Servo ID (0-31)
         id: u8,
+
+        /// For ICS3.5 servos: read by sending FREE. THE SERVO GOES LIMP
+        #[arg(long)]
+        release_torque: bool,
     },
 }
 

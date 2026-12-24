@@ -94,14 +94,18 @@ pub fn execute_position(
             println!("FREE state: current position = {}", current.value());
         }
 
-        PositionCommands::Get { id } => {
+        PositionCommands::Get { id, release_torque } => {
             let servo_id = ServoId::new(*id)?;
 
             if verbose {
                 eprintln!("Reading current position of servo {}...", id);
             }
 
-            let current = tx.get_position(servo_id)?;
+            let current = if *release_torque {
+                tx.read_position_by_releasing_torque(servo_id)?
+            } else {
+                tx.get_position(servo_id)?
+            };
             println!("Current position: {}", current.value());
         }
     }
