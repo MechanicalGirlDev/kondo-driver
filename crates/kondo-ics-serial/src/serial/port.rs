@@ -59,7 +59,7 @@ impl IcsSerialPort {
     /// Wrap an already-open port.
     ///
     /// Test-only seam: everything above this type (the whole ICS transaction layer,
-    /// including the RS-485 echo handling and the resync scan) is otherwise reachable
+    /// including the echo handling and the resync scan) is otherwise reachable
     /// only through a physical serial device. See [`crate::serial::fake::FakePort`].
     ///
     /// Behind the `testing` feature so hs-hal's bus loop can be driven the same way.

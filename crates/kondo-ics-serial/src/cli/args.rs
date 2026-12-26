@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 /// Kondo ICS servo control CLI
 #[derive(Parser, Debug)]
 #[command(name = "kondo-ics")]
-#[command(author, version, about = "Kondo ICS servo control CLI (RS485)", long_about = None)]
+#[command(author, version, about = "Kondo ICS servo control CLI (serial port)", long_about = None)]
 pub struct Cli {
     /// Serial port path
     #[arg(short, long, default_value = "/dev/ttyUSB0")]
@@ -23,7 +23,7 @@ pub struct Cli {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// Skip echo (for RS485 converters that do not return an echo)
+    /// Skip echo (for serial adapters that do not return an echo)
     #[arg(long)]
     pub no_echo: bool,
 

@@ -1,7 +1,7 @@
-//! An in-memory [`SerialPort`] that models an RS-485 half-duplex ICS bus, for tests.
+//! An in-memory [`SerialPort`] that models a half-duplex ICS bus, for tests.
 //!
 //! The transaction layer's hard parts are all about *what comes back on the wire* — the
-//! command echo RS-485 puts in our own receive buffer, the resync scan that walks past it,
+//! command echo a half-duplex link puts in our own receive buffer, the resync scan that walks past it,
 //! and the timeouts. None of that is reachable through a real `serialport::open`, so the
 //! tests drive it through this fake instead.
 //!
@@ -47,7 +47,7 @@ pub struct FakePort {
 }
 
 impl FakePort {
-    /// `echo` mirrors written bytes back (RS-485 half duplex); `replies` are handed out one
+    /// `echo` mirrors written bytes back (half duplex); `replies` are handed out one
     /// per write, in order. A write past the end of `replies` produces silence, i.e. a timeout.
     pub fn new(echo: bool, replies: Vec<Vec<u8>>) -> (Self, Arc<Mutex<BusLog>>) {
         Self::build(echo, replies, false)

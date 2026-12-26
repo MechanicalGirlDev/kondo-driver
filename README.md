@@ -1,17 +1,19 @@
 # Kondo ICS Driver
 
-Independent Rust crates for the Kondo ICS 3.5/3.6 servo protocol and RS-485
+Independent Rust crates for the Kondo ICS 3.5/3.6 servo protocol, its serial
 transport and command-line tool.
 
 ## Crates
 
 - `kondo-ics`: `no_std` protocol types, encoding, and decoding.
-- `kondo-ics-rs485`: serial transport, reusable transaction API, and `kondo-ics-cli`.
+- `kondo-ics-serial`: serial transport, reusable transaction API, and `kondo-ics-cli`.
+- `kondo-ics-rs485`: former name of `kondo-ics-serial`. It only re-exports that
+  crate, so existing users still build; use `kondo-ics-serial` in new code.
 - `kondo-rcb`: `no_std` types, encoding, and decoding of the RCB-4 and RCB-3
   control-board protocols.
 - `kondo-rcb-serial`: transport for both boards and `kondo-rcb-cli`.
 
-The RS-485 crate's `testing` feature exposes its in-memory fake port for
+The `testing` feature of `kondo-ics-serial` exposes its in-memory fake port for
 downstream integration tests.
 
 ## Safety behaviour
@@ -56,11 +58,11 @@ downstream integration tests.
 ## Reiny 0.8 integration
 
 Keep `kondo-ics` dependency-free and usable with `no_std`; keep
-`kondo-ics-rs485` responsible for transport and transactions. Neither crate
+`kondo-ics-serial` responsible for transport and transactions. Neither crate
 declares Reiny ports, and `kondo-ics-cli` is a standalone bring-up tool.
 
 A consuming adapter owns its `main.yaml`, compiled command/feedback types and
-unit conversion. Open its named input/output ports and initialize the RS-485
+unit conversion. Open its named input/output ports and initialize the serial
 bus before `Cloudy::ready()`. On `Cloudy::shutdown()`, complete the application's
 safe-output policy before dropping the transport. Namespace identity belongs
 to the deployment/module path, not the servo address. Use the transport's

@@ -162,6 +162,14 @@ version = "0.1.4"
 name = "kondo-ics-rs485"
 version = "0.1.4"
 dependencies = [
+ "kondo-ics",
+ "kondo-ics-serial",
+]
+
+[[package]]
+name = "kondo-ics-serial"
+version = "0.1.4"
+dependencies = [
  "clap",
  "kondo-ics",
  "serialport",

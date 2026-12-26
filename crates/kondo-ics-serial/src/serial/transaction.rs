@@ -211,7 +211,7 @@ impl<'a> IcsTransaction<'a> {
     /// Send a position command (without reading the response)
     ///
     /// For high-speed control loops. Returns immediately without reading the response.
-    /// To allow the RS485 bus to clear, the caller must wait for the servo to finish responding.
+    /// To allow the bus to clear, the caller must wait for the servo to finish responding.
     ///
     /// The first command after a batch read (or a drain) starts a new batch and
     /// discards all unread input first, so that a reply which came too late for
@@ -1050,7 +1050,7 @@ mod tests {
     const ID1: u8 = 1;
 
     /// Build a port that speaks `replies` (one per write) and, when `echo`, mirrors our
-    /// own bytes back the way a half-duplex RS-485 pair does.
+    /// own bytes back the way a half-duplex link does.
     fn bus(echo: bool, replies: Vec<Vec<u8>>) -> (IcsSerialPort, Arc<Mutex<BusLog>>) {
         let (fake, log) = FakePort::new(echo, replies);
         (IcsSerialPort::from_port(Box::new(fake)), log)

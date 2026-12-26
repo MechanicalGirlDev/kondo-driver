@@ -1,14 +1,14 @@
-//! Kondo ICS servo control CLI (RS485)
+//! Kondo ICS servo control CLI (serial port)
 
 use clap::Parser;
 use core::time::Duration;
-use kondo_ics_rs485::cli::commands::{
+use kondo_ics_serial::cli::commands::{
     execute_eeprom, execute_generic, execute_id, execute_position, execute_read, execute_scan,
     execute_write,
 };
-use kondo_ics_rs485::cli::{Cli, Commands};
-use kondo_ics_rs485::error::Result;
-use kondo_ics_rs485::serial::{IcsSerialPort, IcsTransaction};
+use kondo_ics_serial::cli::{Cli, Commands};
+use kondo_ics_serial::error::Result;
+use kondo_ics_serial::serial::{IcsSerialPort, IcsTransaction};
 
 fn main() {
     if let Err(e) = run() {
