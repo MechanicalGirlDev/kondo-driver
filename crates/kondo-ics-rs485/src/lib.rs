@@ -1,12 +1,6 @@
-//! Kondo ICS servo control library (RS485)
+//! Former name of [`kondo_ics_serial`], kept so that existing users still build.
 //!
-//! Expose the serial communication layer (`serial`) as a library so it can be reused by `hs-hal` and others.
+//! Nothing in the transport is specific to RS-485: it drives any serial port. Use
+//! `kondo-ics-serial` in new code. Every item here is the same item, not a copy.
 
-extern crate alloc;
-
-pub mod cli;
-pub mod error;
-pub mod serial;
-
-pub use error::{CliError, Result, WriteStage};
-pub use serial::{EepromWrite, IcsSerialPort, IcsTransaction};
+pub use kondo_ics_serial::*;
