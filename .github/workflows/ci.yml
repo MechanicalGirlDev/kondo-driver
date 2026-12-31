@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: '1.97'
+          toolchain: '1.101'
           components: clippy, rustfmt
       - run: sudo apt-get update && sudo apt-get install --yes pkg-config libudev-dev
       - run: cargo fmt --all --check
